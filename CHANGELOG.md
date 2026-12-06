@@ -43,3 +43,7 @@ published; the release gates and manual publication in
   preserving the existing transport and crypto feature selections.
 - Update h2 to `0.4.16` to address the inherited HTTP/2 empty DATA-frame
   resource-exhaustion advisory.
+
+- Update the workspace lock to `url` `2.5.9` and `form_urlencoded` `1.2.3` to
+  address RUSTSEC-2026-0592. Move `chacha20` to the unyanked `0.10.2` release
+  ([#5](https://github.com/d-tietjen/shard-stream/pull/5)).
