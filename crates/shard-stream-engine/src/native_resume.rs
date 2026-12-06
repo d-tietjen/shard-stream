@@ -1980,6 +1980,12 @@ impl SinkReplay for OrdinarySink<'_> {
         partition: TopicPartition,
         start: LogicalOffset,
     ) -> EngineResult<()> {
+        // Generation reopen reconciles its recorded removals. Runtime
+        // retirement enters through the original generation checkpoint.
+        #[cfg(unix)]
+        if self.engine.native_generation.is_some() {
+            return Ok(());
+        }
         self.engine.collect_garbage(partition, start)
     }
     fn pending_atomic_groups(&mut self) -> EngineResult<Vec<DurableAtomicGroup>> {

@@ -18,11 +18,12 @@ use shard_stream_core::{
     OwnedFileHandle, ShardId, TopicPartition,
 };
 use shardlog::{
-    ExtentCatalogEntry, JournalEvent, LocalObjectTier, RECOVERY_EXTENT_HEADER_BYTES,
-    RECOVERY_EXTENT_PREFIX_BYTES, RECOVERY_JOURNAL_PREFIX_BYTES, RecoveryExtentHeader,
-    RecoveryExtentTail, ShardRecoveryGuard, ShardStore, ShardStoreConfig, StorageError, TierExtent,
-    TierManifest, TierRecoveryGuard, inspect_recovery_extent, inspect_recovery_extent_tail,
-    inspect_recovery_journal, recovery_extent_frame_bytes, recovery_journal_frame_bytes,
+    ExtentCatalogEntry, JournalEvent, LocalObjectTier, NativeNamespaceOperation,
+    NativeNamespaceProbe, RECOVERY_EXTENT_HEADER_BYTES, RECOVERY_EXTENT_PREFIX_BYTES,
+    RECOVERY_JOURNAL_PREFIX_BYTES, RecoveryExtentHeader, RecoveryExtentTail, ShardRecoveryGuard,
+    ShardStore, ShardStoreConfig, StorageError, TierExtent, TierManifest, TierRecoveryGuard,
+    inspect_recovery_extent, inspect_recovery_extent_tail, inspect_recovery_journal,
+    recovery_extent_frame_bytes, recovery_journal_frame_bytes,
 };
 
 use crate::worker::PrimaryStore;
@@ -155,6 +156,33 @@ struct Source {
     fact: RecoverySourceFact,
 }
 
+/// One actual legacy marker scan paid before any related open or repair.
+struct LegacyNamespaceAllowance {
+    expiry: Instant,
+    max_path_bytes: usize,
+    usage: NativeRecoveryUsage,
+}
+
+impl LegacyNamespaceAllowance {
+    fn admit(&mut self, probe: NativeNamespaceProbe<'_>) -> shardlog::StorageResult<()> {
+        let exhausted =
+            || StorageError::LimitExceeded("native recovery allowance exhausted".into());
+        if Instant::now() >= self.expiry
+            || probe.path.as_os_str().as_encoded_bytes().len() > self.max_path_bytes
+        {
+            return Err(exhausted());
+        }
+        self.usage.entries = self.usage.entries.checked_sub(1).ok_or_else(exhausted)?;
+        match probe.operation {
+            NativeNamespaceOperation::OpenDirectory | NativeNamespaceOperation::LookupMarker => {
+                self.usage.files = self.usage.files.checked_sub(1).ok_or_else(exhausted)?;
+            }
+            NativeNamespaceOperation::NextEntry => {}
+        }
+        Ok(())
+    }
+}
+
 struct Attempt {
     config: EngineConfig,
     limits: NativeRecoveryLimits,
@@ -170,6 +198,10 @@ struct Attempt {
     engine_facts: Vec<RecoverySourceFact>,
     native_discovery_visits: usize,
     native_discovery_path_bytes: usize,
+    // Current entries plus the configured shard names recovery may create.
+    namespace_entries: usize,
+    namespace_shards: usize,
+    namespace_max_shard: u32,
     sources: Vec<Source>,
     extents: Vec<RecoveryExtentObservation>,
     tier_manifests: Vec<RecoveryTierManifestObservation>,
@@ -391,6 +423,9 @@ impl NativeRecoveryCensus {
             engine_facts: Vec::new(),
             native_discovery_visits: 0,
             native_discovery_path_bytes: 0,
+            namespace_entries: 0,
+            namespace_shards: 0,
+            namespace_max_shard: 0,
             sources: Vec::new(),
             extents: Vec::new(),
             tier_manifests: Vec::new(),
@@ -688,6 +723,49 @@ fn identity(error: impl std::fmt::Display) -> EngineError {
 }
 
 impl Attempt {
+    /// Bounds all lookups, directory visits including EOF, path copies and
+    /// the real directory stream for one scan. Each actual call still runs.
+    fn namespace_allowance(&self, current_shard: bool) -> Result<LegacyNamespaceAllowance> {
+        let root = self.root.as_ref().ok_or_else(limited)?;
+        let max_marker = root
+            .path()
+            .as_os_str()
+            .len()
+            .checked_add("/shards/shard-/.native-generation-required-v1".len())
+            .and_then(|n| {
+                n.checked_add(self.namespace_max_shard.checked_ilog10().unwrap_or(0) as usize + 1)
+            })
+            .ok_or_else(limited)?;
+        if max_marker > self.limits.max_path_bytes {
+            return Err(limited());
+        }
+        let files = self
+            .namespace_shards
+            .checked_add(3 + usize::from(current_shard))
+            .ok_or_else(limited)?;
+        let entries = files
+            .checked_add(self.namespace_entries)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(limited)?;
+        let work = self
+            .limits
+            .max_path_bytes
+            .checked_add(256)
+            .and_then(|per_entry| per_entry.checked_mul(entries))
+            .ok_or_else(limited)?;
+        Ok(LegacyNamespaceAllowance {
+            expiry: self.expiry,
+            max_path_bytes: self.limits.max_path_bytes,
+            usage: NativeRecoveryUsage {
+                files,
+                entries,
+                declared_bytes: work.checked_add(65_536).ok_or_else(limited)?,
+                read_bytes: 0,
+                work_bytes: u64::try_from(work).map_err(|_| limited())?,
+            },
+        })
+    }
+
     // Reserve the whole configured set BEFORE the first mutable native open.
     // Empty stores still create locks/packs/directories and fixed maps/queues.
     // Counts conservatively include missing-path opens and temporary sync FDs;
@@ -794,11 +872,22 @@ impl Attempt {
             .map_err(|_| limited())?
             .checked_mul(4)
             .ok_or_else(limited)?;
-        let work = read
+        let mut work = read
             .checked_mul(8)
             .and_then(|n| n.checked_add(u64::try_from(bytes).ok()?.checked_mul(4)?))
             .and_then(|n| n.checked_add(u64::try_from(entries).ok()?.checked_mul(32)?))
             .ok_or_else(limited)?;
+        if matches!(self.primary_setup, PrimarySetup::Ordinary) {
+            let namespace = self.namespace_allowance(true)?.usage;
+            files = add(files, mul(namespace.files, count)?)?;
+            entries = add(entries, mul(namespace.entries, count)?)?;
+            bytes = add(bytes, mul(namespace.declared_bytes, count)?)?;
+            work = namespace
+                .work_bytes
+                .checked_mul(u64::from(self.config.shard_count))
+                .and_then(|extra| work.checked_add(extra))
+                .ok_or_else(limited)?;
+        }
         Ok(NativeRecoveryUsage {
             files,
             entries,
@@ -818,21 +907,28 @@ impl Attempt {
         if let PrimarySetup::Owned(primary) = &mut self.primary_setup {
             return primary.open(shard, config, self.expiry);
         }
+        let expiry = retained.then_some(self.expiry);
+        let mut namespace = self.namespace_allowance(true)?;
         let store = if let Some(index) = self.shards.iter().position(|(id, _)| *id == shard) {
             if retained {
-                ShardStore::open_under_census_until(config, &self.shards[index].1, self.expiry)?
+                ShardStore::open_with_namespace_admission(
+                    config,
+                    Some(&self.shards[index].1),
+                    expiry,
+                    |probe| namespace.admit(probe),
+                )?
             } else {
                 let (_, guard) = self.shards.swap_remove(index);
-                ShardStore::open_after_census(config, guard)?
+                ShardStore::open_with_namespace_admission(config, Some(&guard), expiry, |probe| {
+                    namespace.admit(probe)
+                })?
             }
         } else {
             // No pre-open shard existed. A native new store acquires its
             // own concrete lease; absence never supplied a permission.
-            if retained {
-                ShardStore::open_until(config, self.expiry)?
-            } else {
-                ShardStore::open(config)?
-            }
+            ShardStore::open_with_namespace_admission(config, None, expiry, |probe| {
+                namespace.admit(probe)
+            })?
         };
         Ok(PrimaryStore::Ordinary(store))
     }
@@ -977,6 +1073,7 @@ impl Attempt {
             self.root = Some(self.owner.root_handle().map_err(identity)?);
         }
         let root = self.root.as_ref().ok_or_else(limited)?.retain();
+        self.refuse_generation_profile(&root)?;
         if self.writable_journal {
             let bytes = root.path().as_os_str().len();
             if bytes > self.limits.max_path_bytes {
@@ -988,13 +1085,25 @@ impl Attempt {
         if let Some(journal) = self.optional_file(&root, OsStr::new("coordinator.ssj"))? {
             self.scan_source(journal, RecoverySourceKind::Coordinator, ShardId::new(0), 0)?;
         }
+        self.namespace_shards = usize::try_from(self.config.shard_count).map_err(|_| limited())?;
+        self.namespace_entries = self.namespace_shards;
+        self.namespace_max_shard = self.config.shard_count.saturating_sub(1);
         if let Some(shards) = self.optional_directory(&root, OsStr::new("shards"))? {
-            let ids = self.shard_names(&shards)?;
+            let (ids, entries) = self.shard_names(&shards)?;
+            self.namespace_shards = ids.len();
+            self.namespace_entries = entries;
+            for id in &ids {
+                self.namespace_max_shard = self.namespace_max_shard.max(id.get());
+            }
             for number in 0..self.config.shard_count {
                 self.charge(0, 1, 128, 0, ids.len() as u64)?;
                 let shard = ShardId::new(number);
                 if !ids.contains(&shard) {
                     self.missing(&shards, OsStr::new(&format!("shard-{shard}")))?;
+                    self.namespace_shards =
+                        self.namespace_shards.checked_add(1).ok_or_else(limited)?;
+                    self.namespace_entries =
+                        self.namespace_entries.checked_add(1).ok_or_else(limited)?;
                 }
             }
             for shard in ids {
@@ -1044,7 +1153,8 @@ impl Attempt {
             }
             for name in ["manifests", "objects"] {
                 if let Some(directory) = self.optional_directory(&tier_root, OsStr::new(name))? {
-                    for shard in self.shard_names(&directory)? {
+                    let (physical_ids, _) = self.shard_names(&directory)?;
+                    for shard in physical_ids {
                         self.charge(0, 1, size_of::<ShardId>() * 2, 0, ids.len() as u64)?;
                         if !ids.contains(&shard) {
                             ids.try_reserve(1).map_err(|_| limited())?;
@@ -1070,6 +1180,42 @@ impl Attempt {
         self.charge(0, 1, size_of::<PathBuf>(), 0, 0)?;
         self.missing_paths.try_reserve(1).map_err(|_| limited())?;
         self.missing_paths.push(root.path().join(name));
+        Ok(())
+    }
+
+    // Refuse before acquiring repair-capable native files. Unlike an ordinary
+    // engine opener, this path debits its SAME original native budget and E;
+    // absence is not a required missing source and must not enter restore plans.
+    fn refuse_generation_profile(&mut self, root: &OwnedDirectoryHandle) -> Result<()> {
+        for name in crate::generation::ROOT_MARKERS {
+            let name = OsStr::new(name);
+            self.path(root, name)?;
+            self.charge(1, 1, size_of::<OwnedFileHandle>() + 256, 0, 256)?;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let PrimarySetup::Owned(primary) = &mut self.primary_setup {
+                primary.check(self.expiry)?;
+                let observed = root.entry_kind_until(name, &primary.context.budget);
+                if primary.directory_result(observed)?.is_some() {
+                    return Err(identity(
+                        "native generation owned recovery is not installed",
+                    ));
+                }
+                self.clock()?;
+                continue;
+            }
+            let observed = root.open_file(name, OwnedFileAccess::ReadOnly);
+            self.clock()?;
+            match observed {
+                Ok(_) => {
+                    return Err(identity(
+                        "native generation owned recovery is not installed",
+                    ));
+                }
+                Err(DirectoryOwnershipError::Io(error))
+                    if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(identity(error)),
+            }
+        }
         Ok(())
     }
 
@@ -1167,16 +1313,18 @@ impl Attempt {
 
     // Discover actual native physical directories, including an older ring's
     // shards outside today's configured count. No latest/config-only filter.
-    fn shard_names(&mut self, directory: &OwnedDirectoryHandle) -> Result<Vec<ShardId>> {
+    fn shard_names(&mut self, directory: &OwnedDirectoryHandle) -> Result<(Vec<ShardId>, usize)> {
         self.charge(1, 1, 65_536, 0, 0)?;
         let mut names = directory.entries().map_err(identity)?;
         let mut ids = Vec::new();
+        let mut entries = 0usize;
         loop {
             self.charge(0, 1, 512, 0, 512)?;
             let Some(name) = names.next() else {
                 break;
             };
             let name = name.map_err(identity)?;
+            entries = entries.checked_add(1).ok_or_else(limited)?;
             let Some(text) = name.to_str() else {
                 continue;
             };
@@ -1194,7 +1342,7 @@ impl Attempt {
             ids.push(ShardId::new(number));
         }
         directory.validate().map_err(identity)?;
-        Ok(ids)
+        Ok((ids, entries))
     }
 
     fn scan_primary(&mut self, directory: &OwnedDirectoryHandle, shard: ShardId) -> Result<()> {
@@ -1207,6 +1355,11 @@ impl Attempt {
             };
             let name = name.map_err(identity)?;
             self.measure_native_discovery_path(directory, &name)?;
+            if name == ".native-generation-required-v1" {
+                return Err(identity(
+                    "native generation owned recovery is not installed",
+                ));
+            }
             let Some(text) = name.to_str() else {
                 continue;
             };

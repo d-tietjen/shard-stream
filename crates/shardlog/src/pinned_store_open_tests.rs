@@ -248,6 +248,35 @@ impl Fixture {
         before
     }
 }
+#[test]
+fn recognizable_generation_marker_refuses_before_tail_repair_or_pending_deletion() {
+    let fixture = Fixture::new(1, false);
+    fixture.append_tail(0);
+    let before = fs::read(fixture.path(0)).expect("actual partial native tail");
+    let pending = pending_pack_deletion_path(&fixture.path(99));
+    fs::write(&pending, b"actual retained pending native deletion").expect("real pending file");
+    fs::write(fixture.root.0.join(".native-generation-required-v1"), [])
+        .expect("actual refusal marker, no generation authority inferred");
+    let checks = Checks::new();
+    let error = fixture
+        .open(&checks)
+        .expect_err("unsupported pinned open must refuse");
+    assert_eq!(error.failure(), PinnedStoreOpenFailure::Identity);
+    assert!(checks.denied.get());
+    assert_eq!(
+        fs::read(fixture.path(0)).expect("native tail remains unmodified"),
+        before
+    );
+    assert_eq!(
+        fs::read(&pending).expect("pending deletion remains retained"),
+        b"actual retained pending native deletion"
+    );
+    assert_eq!(
+        unit_count(error.outcomes(), PinnedStoreOpenPhase::TailTruncated),
+        0
+    );
+}
+
 fn unit_count(outcomes: &[PinnedStoreOpenOutcome], selected: PinnedStoreOpenPhase) -> usize {
     outcomes.iter().filter(|row|matches!(row,PinnedStoreOpenOutcome::Unit {phase,result:Ok(() )} if *phase==selected)).count()
 }

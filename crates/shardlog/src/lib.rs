@@ -15,6 +15,7 @@ mod fetch_limits;
 mod journal;
 #[allow(missing_docs)]
 mod model;
+mod prefix;
 mod recovery_codec;
 mod recovery_payload;
 #[allow(missing_docs)]
@@ -101,6 +102,14 @@ pub use model::{
     RecordId, Reservation, RingEpoch, ShardId, StreamOffset, TopicId, TopicPartition,
     VirtualLaneId,
 };
+#[doc(hidden)]
+pub use prefix::{NativeNamespaceOperation, NativeNamespaceProbe, refuse_unobserved_root};
+pub use prefix::{
+    NativePrefixDigest, NativePrefixFile, NativePrefixObserver, NativePrefixRecovery,
+    NativePrefixReservation, NativePrefixStart, NativePrefixTicket, NativePrefixTransition,
+    NativePrefixWrite, NativePrefixWriter, native_prefix_recovery_frame_cost,
+    native_prefix_recovery_sort_cost,
+};
 #[cfg(unix)]
 pub use tier::TierRecoveryGuard;
 #[doc(hidden)]
@@ -117,9 +126,10 @@ pub use tier::{
 
 pub use recovery_codec::{
     RECOVERY_EXTENT_HEADER_BYTES, RECOVERY_EXTENT_PREFIX_BYTES, RECOVERY_JOURNAL_PREFIX_BYTES,
-    RecoveryExtentHeader, RecoveryExtentTail, RecoveryExtentTailUnknown, inspect_recovery_extent,
-    inspect_recovery_extent_tail, inspect_recovery_journal, recovery_extent_frame_bytes,
-    recovery_journal_fixed_inspection_cost, recovery_journal_frame_bytes,
+    RecoveryExtentHeader, RecoveryExtentTail, RecoveryExtentTailUnknown,
+    inspect_recovery_checkpoint, inspect_recovery_extent, inspect_recovery_extent_tail,
+    inspect_recovery_journal, recovery_extent_frame_bytes, recovery_journal_fixed_inspection_cost,
+    recovery_journal_frame_bytes,
 };
 
 pub use recovery_payload::{

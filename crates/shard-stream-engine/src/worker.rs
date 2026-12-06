@@ -21,8 +21,14 @@ use shardlog::{
 use crate::config::COMMAND_OVERHEAD_BYTES;
 use crate::{EngineConfig, EngineError, EngineResult};
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod native_retirement;
 #[path = "worker_primary.rs"]
 mod primary;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use native_retirement::RetirementWorker;
+#[cfg(all(test, unix))]
+pub(crate) mod retention_test;
 pub(crate) use primary::PrimaryStore;
 #[cfg(unix)]
 #[path = "worker_start.rs"]
@@ -188,14 +194,18 @@ struct AppendCommand {
 
 struct SyncRequest {
     file: File,
+    prefix_tickets: Vec<Box<dyn shardlog::NativePrefixTicket>>,
     commands: Vec<AppendCommand>,
     outcomes: Vec<StorageResult<AppendDurability>>,
     completion: Option<SyncSender<StorageResult<()>>>,
+    #[cfg(all(test, unix))]
+    test_control: Option<Arc<retention_test::Control>>,
 }
 
 struct AppendGroupOutput {
     outcomes: Vec<StorageResult<AppendDurability>>,
     sync_file: Option<File>,
+    prefix_tickets: Vec<Box<dyn shardlog::NativePrefixTicket>>,
 }
 
 pub(crate) enum FetchCompletion {
@@ -213,6 +223,13 @@ pub(crate) enum FetchCompletion {
 // batch; queue memory is already bounded by slots and charged bytes.
 #[allow(clippy::large_enum_variant)]
 enum ShardCommand {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    NativeRetirement(native_retirement::Command),
+    #[cfg(all(test, unix))]
+    InstallRetentionTestControl {
+        control: Arc<retention_test::Control>,
+        response: SyncSender<()>,
+    },
     #[cfg(any(target_os = "linux", target_os = "android"))]
     OwnedGc(gc::Command),
     BoundedFetch(bounded_fetch::Command),
@@ -233,6 +250,8 @@ enum ShardCommand {
     },
     Sync {
         response: SyncSender<StorageResult<()>>,
+        #[cfg(unix)]
+        checkpoint: Option<(TopicPartition, crate::coordinator::Checkpoint)>,
     },
     GarbageCollect {
         topic_partition: TopicPartition,
@@ -258,6 +277,12 @@ pub(crate) struct ShardHandle {
     recovered_input: Option<start::InputSlot>,
 }
 
+struct ShardOpenProfile<'a> {
+    config: &'a EngineConfig,
+    #[cfg(unix)]
+    generation: Option<&'a crate::generation::Opening>,
+}
+
 impl ShardHandle {
     pub(crate) fn spawn(
         config: &EngineConfig,
@@ -271,13 +296,57 @@ impl ShardHandle {
         shard_id: ShardId,
         directory_ownership: Option<Arc<shard_stream_core::DirectoryOwnership>>,
     ) -> EngineResult<(Self, Vec<ExtentCatalogEntry>)> {
+        Self::spawn_inner(
+            ShardOpenProfile {
+                config,
+                #[cfg(unix)]
+                generation: None,
+            },
+            shard_id,
+            directory_ownership,
+        )
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn spawn_with_prefix(
+        config: &EngineConfig,
+        shard_id: ShardId,
+        opening: &crate::generation::Opening,
+    ) -> EngineResult<(Self, Vec<ExtentCatalogEntry>)> {
+        Self::spawn_inner(
+            ShardOpenProfile {
+                config,
+                generation: Some(opening),
+            },
+            shard_id,
+            Some(Arc::clone(&opening.owner)),
+        )
+    }
+
+    fn spawn_inner(
+        profile: ShardOpenProfile<'_>,
+        shard_id: ShardId,
+        directory_ownership: Option<Arc<shard_stream_core::DirectoryOwnership>>,
+    ) -> EngineResult<(Self, Vec<ExtentCatalogEntry>)> {
+        let config = profile.config;
         let directory = shard_directory(&config.data_dir, shard_id);
-        let primary = ShardStore::open(ShardStoreConfig {
+        let primary_config = ShardStoreConfig {
             directory,
             shard_id,
             target_pack_bytes: config.target_pack_bytes,
             max_batch_bytes: config.max_batch_bytes,
-        })?;
+        };
+        #[cfg(unix)]
+        let primary = match profile.generation {
+            Some(opening) => ShardStore::open_under_census_with_prefix(
+                primary_config,
+                opening.guard(shard_id)?,
+                opening.generation.observer(),
+            )?,
+            None => ShardStore::open(primary_config)?,
+        };
+        #[cfg(not(unix))]
+        let primary = ShardStore::open(primary_config)?;
         let mut tier = config
             .object_store_dir
             .as_ref()
@@ -301,6 +370,12 @@ impl ShardHandle {
         let stores = LaneStores {
             primary: PrimaryStore::Ordinary(primary),
             tier,
+            #[cfg(unix)]
+            generation: profile
+                .generation
+                .map(|opening| (shard_id, Arc::clone(&opening.generation))),
+            #[cfg(all(test, unix))]
+            test_control: None,
         };
         let (sync_sender, sync_receiver) = sync_channel(SYNC_QUEUE_SLOTS);
         let sync_ownership = directory_ownership.as_ref().map(Arc::clone);
@@ -387,7 +462,13 @@ impl ShardHandle {
         recovered_worker_clock(expiry)?;
         let sync_directory = primary.retain_directory();
         let lane_directory = primary.retain_directory();
-        let stores = LaneStores { primary, tier };
+        let stores = LaneStores {
+            primary,
+            tier,
+            generation: None,
+            #[cfg(all(test, unix))]
+            test_control: None,
+        };
         let (sync_sender, sync_receiver) = sync_channel(SYNC_QUEUE_SLOTS);
         // The incremental real handle joins any already-spawned worker on
         // every later failure; no half-open continuation detaches a worker.
@@ -571,8 +652,73 @@ impl ShardHandle {
 
     pub(crate) fn begin_sync(&self) -> EngineResult<Receiver<StorageResult<()>>> {
         let (response, receiver) = sync_channel(1);
-        self.try_send(ShardCommand::Sync { response }, COMMAND_OVERHEAD_BYTES)?;
+        self.try_send(
+            ShardCommand::Sync {
+                response,
+                #[cfg(unix)]
+                checkpoint: None,
+            },
+            COMMAND_OVERHEAD_BYTES,
+        )?;
         Ok(receiver)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn install_retention_control_for_test(&self, control: Arc<retention_test::Control>) {
+        let (response, receiver) = sync_channel(1);
+        self.try_send(
+            ShardCommand::InstallRetentionTestControl { control, response },
+            COMMAND_OVERHEAD_BYTES,
+        )
+        .expect("install owned fixture control");
+        receiver
+            .recv()
+            .expect("actual worker installed fixture control");
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn close_append_queue_for_test(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("actual owned append worker joined");
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn queued_bytes_for_test(&self) -> usize {
+        self.sender
+            .as_ref()
+            .expect("actual shard sender")
+            .stats()
+            .used_bytes
+    }
+
+    /// Component-fixture entry through the actual ordinary shard command queue.
+    /// Returning Ok is a completed observation; no borrow/deletion grant escapes.
+    #[cfg(all(test, unix))]
+    pub(crate) fn checkpoint_join_for_test(
+        &self,
+        partition: TopicPartition,
+        checkpoint: crate::coordinator::Checkpoint,
+    ) -> EngineResult<()> {
+        let (response, receiver) = sync_channel(1);
+        let charge = COMMAND_OVERHEAD_BYTES
+            .checked_add(std::mem::size_of::<crate::coordinator::Checkpoint>())
+            .ok_or(EngineError::AdmissionLimited {
+                shard_id: self.shard_id,
+                reason: "checkpoint command byte charge overflow",
+            })?;
+        self.try_send(
+            ShardCommand::Sync {
+                response,
+                checkpoint: Some((partition, checkpoint)),
+            },
+            charge,
+        )?;
+        receiver
+            .recv()
+            .map_err(|_| EngineError::WorkerStopped(self.shard_id))??;
+        Ok(())
     }
 
     pub(crate) fn garbage_collect(
@@ -686,6 +832,14 @@ fn run_sync_worker(receiver: Receiver<SyncRequest>) {
             }
         }
 
+        #[cfg(all(test, unix))]
+        for control in requests
+            .iter()
+            .filter_map(|request| request.test_control.as_ref())
+        {
+            control.before_sync();
+        }
+
         // The append worker submits fences in write order. Pack rotation
         // synchronizes the previous active file before switching files, so a
         // sync of the newest descriptor covers every request in this batch
@@ -698,18 +852,29 @@ fn run_sync_worker(receiver: Receiver<SyncRequest>) {
             .file
             .sync_data()
             .map_err(StorageError::from);
-        for request in requests {
+        for mut request in requests {
+            let settled = result
+                .as_ref()
+                .map(|_| ())
+                .map_err(clone_storage_error)
+                .and_then(|()| {
+                    for ticket in &mut request.prefix_tickets {
+                        ticket.settle_after_sync()?;
+                    }
+                    Ok(())
+                });
+            // Failure drops the actual entered tickets and latches their
+            // original observer BEFORE exposing a result or releasing a permit.
+            drop(request.prefix_tickets);
+            // A successful barrier releases the original sync descriptor as
+            // well as its tickets before a worker can retire the sealed file.
+            drop(request.file);
             if request.commands.is_empty() {
                 if let Some(completion) = request.completion {
-                    let _ =
-                        completion.send(result.as_ref().map(|_| ()).map_err(clone_storage_error));
+                    let _ = completion.send(settled);
                 }
             } else {
-                finish_append_sync(
-                    request.commands,
-                    request.outcomes,
-                    result.as_ref().map(|_| ()).map_err(clone_storage_error),
-                );
+                finish_append_sync(request.commands, request.outcomes, settled);
             }
         }
     }
@@ -740,6 +905,15 @@ fn run_worker(
             continue;
         };
         match command {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            ShardCommand::NativeRetirement(command) => {
+                native_retirement::run(command, &mut stores, &sync_sender);
+            }
+            #[cfg(all(test, unix))]
+            ShardCommand::InstallRetentionTestControl { control, response } => {
+                stores.test_control = Some(control);
+                let _ = response.send(());
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             ShardCommand::OwnedGc(command) => gc::execute(&mut stores, command),
             ShardCommand::BoundedFetch(command) => bounded_fetch::execute(&mut stores, command),
@@ -781,16 +955,27 @@ fn run_worker(
                 let AppendGroupOutput {
                     outcomes,
                     sync_file,
+                    prefix_tickets,
                 } = stores.append_group(&appends);
                 append_group_tuner.complete_group(Instant::now(), appends.len());
                 if let Some(file) = sync_file {
-                    if let Err(request) = enqueue_sync(&sync_sender, file, appends, outcomes) {
+                    if let Err(request) = enqueue_sync(
+                        &sync_sender,
+                        file,
+                        appends,
+                        outcomes,
+                        prefix_tickets,
+                        #[cfg(all(test, unix))]
+                        stores.test_control.clone(),
+                    ) {
+                        drop(request.prefix_tickets);
                         send_append_results(
                             request.commands,
                             fail_durable_outcomes(request.outcomes, &sync_worker_stopped_error()),
                         );
                     }
                 } else {
+                    drop(prefix_tickets);
                     send_append_results(appends, outcomes);
                 }
             }
@@ -832,8 +1017,26 @@ fn run_worker(
                         .and_then(|primary| primary.read_fetch_plan(&planned)),
                 });
             }
-            ShardCommand::Sync { response } => {
-                let _ = response.send(stores.sync(&sync_sender));
+            ShardCommand::Sync {
+                response,
+                #[cfg(unix)]
+                checkpoint,
+            } => {
+                #[cfg(unix)]
+                let result = match checkpoint {
+                    Some((partition, checkpoint)) => stores
+                        .join_checkpoint(&sync_sender, partition, checkpoint)
+                        .map(drop)
+                        .map_err(|cause| {
+                            StorageError::InvalidInput(format!(
+                                "checkpoint is already durable; physical drain failed: {cause}"
+                            ))
+                        }),
+                    None => stores.sync(&sync_sender),
+                };
+                #[cfg(not(unix))]
+                let result = stores.sync(&sync_sender);
+                let _ = response.send(result);
             }
             ShardCommand::GarbageCollect {
                 topic_partition,
@@ -884,6 +1087,14 @@ fn run_worker(
 }
 
 fn retain_physical_charge(command: Budgeted<ShardCommand>) -> ShardCommand {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if matches!(&*command, ShardCommand::NativeRetirement(_)) {
+        let (mut command, charge) = command.into_parts();
+        if let ShardCommand::NativeRetirement(retirement) = &mut command {
+            retirement.byte_charge = Some(charge);
+        }
+        return command;
+    }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if matches!(&*command, ShardCommand::OwnedGc(_)) {
         let (mut command, charge) = command.into_parts();
@@ -942,13 +1153,18 @@ fn enqueue_sync(
     file: File,
     commands: Vec<AppendCommand>,
     outcomes: Vec<StorageResult<AppendDurability>>,
+    prefix_tickets: Vec<Box<dyn shardlog::NativePrefixTicket>>,
+    #[cfg(all(test, unix))] test_control: Option<Arc<retention_test::Control>>,
 ) -> Result<(), SyncRequest> {
     sync_sender
         .send(SyncRequest {
             file,
+            prefix_tickets,
             commands,
             outcomes,
             completion: None,
+            #[cfg(all(test, unix))]
+            test_control,
         })
         .map_err(|error| error.0)
 }
@@ -1039,6 +1255,10 @@ fn shard_directory(data_dir: &std::path::Path, shard_id: ShardId) -> PathBuf {
 struct LaneStores {
     primary: PrimaryStore,
     tier: Option<LocalObjectTier>,
+    #[cfg(unix)]
+    generation: Option<(ShardId, Arc<crate::generation::Generation>)>,
+    #[cfg(all(test, unix))]
+    test_control: Option<Arc<retention_test::Control>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1052,6 +1272,8 @@ impl LaneStores {
         Ok(BorrowedLaneStores {
             primary: self.primary.native_mut().ok_or_else(primary::unavailable)?,
             tier: &mut self.tier,
+            #[cfg(all(test, unix))]
+            test_control: self.test_control.clone(),
         })
     }
     fn seal_aged_pack(&mut self, age: Duration) -> StorageResult<()> {
@@ -1071,20 +1293,69 @@ impl LaneStores {
                     .map(|_| Err(clone_storage_error(&error)))
                     .collect(),
                 sync_file: None,
+                prefix_tickets: Vec::new(),
             },
         }
     }
     fn sync(&mut self, sender: &SyncSender<SyncRequest>) -> StorageResult<()> {
         self.borrowed()?.sync(sender)
     }
+    #[cfg(unix)]
+    fn join_checkpoint(
+        &mut self,
+        sender: &SyncSender<SyncRequest>,
+        partition: TopicPartition,
+        checkpoint: crate::coordinator::Checkpoint,
+    ) -> EngineResult<NativeRetirementBorrow<'_>> {
+        let (shard_id, generation) = self.generation.as_ref().cloned().ok_or_else(|| {
+            EngineError::InvalidConfig(
+                "native checkpoint join has no installed original owner".into(),
+            )
+        })?;
+        checkpoint.validate_owner(&generation)?;
+        if checkpoint.facts().partition != partition {
+            return Err(EngineError::InvalidConfig(
+                "checkpoint does not belong to this partition".into(),
+            ));
+        }
+        // The actual worker remains here until the SAME sync queue has settled
+        // and dropped original tickets and physical append guards. No manager
+        // mutex is held while waiting for this real completion.
+        self.sync(sender)?;
+        let primary = self.primary.native_mut().ok_or_else(primary::unavailable)?;
+        generation.joined_shard(shard_id)?;
+        let joined = NativeRetirementBorrow {
+            _primary: primary,
+            _checkpoint: checkpoint,
+            _same_worker: std::marker::PhantomData,
+        };
+        #[cfg(all(test, unix))]
+        if let Some(control) = &self.test_control {
+            control.joined();
+        }
+        Ok(joined)
+    }
+
     fn garbage_collect(&mut self, tp: TopicPartition, start: LogicalOffset) -> StorageResult<()> {
         self.borrowed()?.garbage_collect(tp, start)
     }
 }
 
+/// This same worker cannot process a later command while its mutable native
+/// store borrow survives. No channel result can carry this lifetime as a grant.
+#[cfg(unix)]
+struct NativeRetirementBorrow<'a> {
+    _primary: &'a mut ShardStore,
+    _checkpoint: crate::coordinator::Checkpoint,
+    // No allocation: this private borrow cannot move to another worker thread.
+    _same_worker: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
 struct BorrowedLaneStores<'a> {
     primary: &'a mut ShardStore,
     tier: &'a mut Option<LocalObjectTier>,
+    #[cfg(all(test, unix))]
+    test_control: Option<Arc<retention_test::Control>>,
 }
 
 impl BorrowedLaneStores<'_> {
@@ -1136,6 +1407,7 @@ impl BorrowedLaneStores<'_> {
                 return AppendGroupOutput {
                     outcomes,
                     sync_file,
+                    prefix_tickets: self.primary.take_prefix_tickets(),
                 };
             }
             for (index, prepared) in prepared_extents.iter().enumerate() {
@@ -1167,6 +1439,7 @@ impl BorrowedLaneStores<'_> {
                         return AppendGroupOutput {
                             outcomes,
                             sync_file,
+                            prefix_tickets: self.primary.take_prefix_tickets(),
                         };
                     }
                 }
@@ -1191,6 +1464,7 @@ impl BorrowedLaneStores<'_> {
                         return AppendGroupOutput {
                             outcomes,
                             sync_file,
+                            prefix_tickets: self.primary.take_prefix_tickets(),
                         };
                     }
                 }
@@ -1222,6 +1496,7 @@ impl BorrowedLaneStores<'_> {
         AppendGroupOutput {
             outcomes,
             sync_file,
+            prefix_tickets: self.primary.take_prefix_tickets(),
         }
     }
 
@@ -1231,9 +1506,12 @@ impl BorrowedLaneStores<'_> {
         sync_sender
             .send(SyncRequest {
                 file: primary_file,
+                prefix_tickets: self.primary.take_prefix_tickets(),
                 commands: Vec::new(),
                 outcomes: Vec::new(),
                 completion: Some(primary_response),
+                #[cfg(all(test, unix))]
+                test_control: self.test_control.clone(),
             })
             .map_err(|_| {
                 StorageError::Io(io::Error::new(

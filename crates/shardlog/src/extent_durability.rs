@@ -21,6 +21,10 @@ impl ShardStore {
         budget: &mut StorageDurabilityBudget,
         completed: &mut impl FnMut(StorageDurabilityOperation),
     ) -> Result<(), StorageDurabilityFailure> {
+        if self.prefix_observer.is_some() {
+            budget.deny();
+            return Err(StorageDurabilityFailure::Denied);
+        }
         budget.execute(
             StorageDurabilityOperation::Flush,
             || self.active.file.flush(),

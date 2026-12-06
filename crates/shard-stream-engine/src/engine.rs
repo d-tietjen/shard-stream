@@ -140,6 +140,10 @@ pub struct StreamEngine {
     // Keep directory custody through destruction of every engine-owned field.
     // Detached sink workers also retain this exact owner independently.
     directory_ownership: Option<Arc<DirectoryOwnership>>,
+    #[cfg(unix)]
+    native_generation: Option<Arc<crate::generation::Generation>>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    native_retention: Option<crate::NativeRetentionLimits>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -277,7 +281,77 @@ pub trait RetentionGuard: Send + Sync + std::fmt::Debug {
     ) -> EngineResult<()>;
 }
 
+struct EngineOpenProfile {
+    auto_resume_durable_sink: bool,
+    #[cfg(unix)]
+    generation: Option<crate::generation::Opening>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    native_retention: Option<crate::NativeRetentionLimits>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod native_retention;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use native_retention::NativeRetentionFailure;
+
 impl StreamEngine {
+    /// Initializes a fresh content-bound native generation under original
+    /// directory/shard custody. Existing legacy or incomplete storage refuses.
+    /// This initial local RF1 profile refuses retention and owned/pinned opens.
+    #[cfg(unix)]
+    pub fn initialize_native_generation(
+        config: EngineConfig,
+        limits: crate::NativeGenerationLimits,
+    ) -> EngineResult<Self> {
+        Self::open_native_generation(config, limits, None)
+    }
+
+    /// Validates every retained native prefix BEFORE mutable native recovery.
+    /// Missing/reset/truncated WAL refuses without recreating it. The caller
+    /// retains its expected generation separately from this storage directory.
+    #[cfg(unix)]
+    pub fn reopen_native_generation(
+        config: EngineConfig,
+        limits: crate::NativeGenerationLimits,
+        expected: crate::NativeGenerationId,
+    ) -> EngineResult<Self> {
+        Self::open_native_generation(config, limits, Some(expected))
+    }
+
+    #[cfg(unix)]
+    fn open_native_generation(
+        config: EngineConfig,
+        limits: crate::NativeGenerationLimits,
+        expected: Option<crate::NativeGenerationId>,
+    ) -> EngineResult<Self> {
+        let opening = crate::generation::Opening::prepare(&config, limits, expected, false)?;
+        let owner = Arc::clone(&opening.owner);
+        Self::open_inner_profile(
+            Some(owner),
+            config,
+            None,
+            None,
+            None,
+            None,
+            EngineOpenProfile {
+                auto_resume_durable_sink: false,
+                generation: Some(opening),
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                native_retention: None,
+            },
+        )
+    }
+
+    /// Returns the installed original identity while its integrity owner remains
+    /// available. The bytes alone provide no admission or serving authority.
+    #[cfg(unix)]
+    pub fn native_generation_id(&self) -> EngineResult<Option<crate::NativeGenerationId>> {
+        self.native_generation
+            .as_ref()
+            .map(|generation| generation.identity())
+            .transpose()
+    }
+
     /// Maximum payload budget accepted by one fetch request.
     #[must_use]
     pub const fn maximum_fetch_bytes(&self) -> usize {
@@ -427,14 +501,46 @@ impl StreamEngine {
         // Parameters drop in reverse order, after locals. Keep custody last
         // even if validation fails before components move into local state.
         directory_ownership: Option<Arc<DirectoryOwnership>>,
-        mut config: EngineConfig,
+        config: EngineConfig,
         write_fence: Option<Arc<dyn WriteFence>>,
         replication: Option<Arc<dyn ReplicationTransport>>,
         retention_guard: Option<Arc<dyn RetentionGuard>>,
         durable_sink: Option<DurableSinkConfig>,
         auto_resume_durable_sink: bool,
     ) -> EngineResult<Self> {
+        Self::open_inner_profile(
+            directory_ownership,
+            config,
+            write_fence,
+            replication,
+            retention_guard,
+            durable_sink,
+            EngineOpenProfile {
+                auto_resume_durable_sink,
+                #[cfg(unix)]
+                generation: None,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                native_retention: None,
+            },
+        )
+    }
+
+    fn open_inner_profile(
+        directory_ownership: Option<Arc<DirectoryOwnership>>,
+        mut config: EngineConfig,
+        write_fence: Option<Arc<dyn WriteFence>>,
+        replication: Option<Arc<dyn ReplicationTransport>>,
+        retention_guard: Option<Arc<dyn RetentionGuard>>,
+        durable_sink: Option<DurableSinkConfig>,
+        profile: EngineOpenProfile,
+    ) -> EngineResult<Self> {
         config.validate()?;
+        #[cfg(unix)]
+        let generation_opening = profile.generation;
+        #[cfg(unix)]
+        if generation_opening.is_none() {
+            crate::generation::refuse_legacy(&config.data_dir)?;
+        }
         if let Some(owner) = &directory_ownership {
             owner
                 .validate_directory(&config.data_dir)
@@ -487,15 +593,38 @@ impl StreamEngine {
                 )
             })
             .transpose()?;
-        let auto_recover_sink =
-            auto_resume_durable_sink && config.replication_factor == 1 && durable_sink.is_some();
+        let auto_recover_sink = profile.auto_resume_durable_sink
+            && config.replication_factor == 1
+            && durable_sink.is_some();
 
+        #[cfg(unix)]
+        let (journal, recovered) = match &generation_opening {
+            Some(opening) => CoordinatorJournal::open_with_prefix(
+                config.data_dir.join("coordinator.ssj"),
+                opening.generation.observer(),
+            )?,
+            None => CoordinatorJournal::open(config.data_dir.join("coordinator.ssj"))?,
+        };
+        #[cfg(not(unix))]
         let (journal, recovered) =
             CoordinatorJournal::open(config.data_dir.join("coordinator.ssj"))?;
         let retained_log_starts = retention_hints(&recovered.events);
         let mut shards = Vec::with_capacity(config.shard_count as usize);
         let mut catalog = HashMap::new();
         for shard_id in config.shard_ids() {
+            #[cfg(unix)]
+            let (handle, entries) = match &generation_opening {
+                Some(opening) => ShardHandle::spawn_with_prefix(&config, shard_id, opening)?,
+                None => match &directory_ownership {
+                    Some(owner) => ShardHandle::spawn_with_ownership(
+                        &config,
+                        shard_id,
+                        Some(Arc::clone(owner)),
+                    )?,
+                    None => ShardHandle::spawn(&config, shard_id)?,
+                },
+            };
+            #[cfg(not(unix))]
             let (handle, entries) = match &directory_ownership {
                 Some(owner) => {
                     ShardHandle::spawn_with_ownership(&config, shard_id, Some(Arc::clone(owner)))?
@@ -523,8 +652,24 @@ impl StreamEngine {
         }
 
         let recovered_states = recover_partition_states(&config, &recovered.events, &catalog, 1)?;
+        #[cfg(unix)]
+        let recovered_states = {
+            let mut states = recovered_states;
+            if let Some(opening) = &generation_opening {
+                crate::coordinator::bind_replayed(&mut states, &opening.generation)?;
+            }
+            states
+        };
         let mut recovered_partitions = recovered_states.keys().copied().collect::<Vec<_>>();
         recovered_partitions.sort_unstable();
+        #[cfg(unix)]
+        let journal = match &generation_opening {
+            Some(opening) => {
+                ControlJournal::spawn_with_generation(journal, Arc::clone(&opening.generation))?
+            }
+            None => ControlJournal::spawn(journal)?,
+        };
+        #[cfg(not(unix))]
         let journal = ControlJournal::spawn(journal)?;
         let coordinators =
             CoordinatorPool::spawn(config.shard_count as usize, recovered_states, &journal)?;
@@ -547,13 +692,25 @@ impl StreamEngine {
             retention_guard,
             durable_sink,
             directory_ownership,
+            #[cfg(unix)]
+            native_generation: generation_opening.map(|opening| opening.generation),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            native_retention: profile.native_retention,
         };
         if auto_recover_sink {
             engine.resume_durable_sink(&engine.recovered_partitions)?;
         }
-        for (topic_partition, log_start) in retained_log_starts {
-            if log_start.get() > 0 {
-                engine.collect_garbage(topic_partition, log_start)?;
+        // The native profile has already settled any recorded removal before
+        // opening the native scanners. Legacy reopen retains automatic GC.
+        #[cfg(unix)]
+        let collect_recovered = engine.native_generation.is_none();
+        #[cfg(not(unix))]
+        let collect_recovered = true;
+        if collect_recovered {
+            for (topic_partition, log_start) in retained_log_starts {
+                if log_start.get() > 0 {
+                    engine.collect_garbage(topic_partition, log_start)?;
+                }
             }
         }
         Ok(engine)
@@ -683,6 +840,27 @@ impl StreamEngine {
     }
 
     fn append_inner(
+        &self,
+        request: AppendRequest,
+        sink_context: Option<Bytes>,
+    ) -> EngineResult<AppendResponse> {
+        self.check_native_generation()?;
+        let response = self.append_native_inner(request, sink_context)?;
+        // Cached producer paths perform no write/reservation. They still
+        // cannot turn this owner's latched uncertainty into a qualified ACK.
+        self.check_native_generation()?;
+        Ok(response)
+    }
+
+    fn check_native_generation(&self) -> EngineResult<()> {
+        #[cfg(unix)]
+        if let Some(generation) = &self.native_generation {
+            generation.identity()?;
+        }
+        Ok(())
+    }
+
+    fn append_native_inner(
         &self,
         request: AppendRequest,
         sink_context: Option<Bytes>,
@@ -1056,6 +1234,12 @@ impl StreamEngine {
         batch: &ReplicaAppend,
         source: Option<&ReplicaSourceIdentity>,
     ) -> EngineResult<ReplicaAppendPlan> {
+        #[cfg(unix)]
+        if self.native_generation.is_some() {
+            return Err(EngineError::InvalidConfig(
+                "native generation replica ingestion is not installed".into(),
+            ));
+        }
         let topic_partition =
             TopicPartition::new(batch.reservation.topic_id, batch.reservation.partition_id);
         if self.requires_physical_admission
@@ -1228,6 +1412,17 @@ impl StreamEngine {
         &self,
         appends: Vec<(ReplicaAppend, ReplicaAppendPlan)>,
     ) -> Vec<EngineResult<AppendResponse>> {
+        #[cfg(unix)]
+        if self.native_generation.is_some() {
+            return appends
+                .into_iter()
+                .map(|_| {
+                    Err(EngineError::InvalidConfig(
+                        "native generation replica execution is not installed".into(),
+                    ))
+                })
+                .collect();
+        }
         enum Pending {
             Legacy {
                 batch: ReplicaAppend,
@@ -1422,6 +1617,7 @@ impl StreamEngine {
         request: FetchRequest,
         include_unresolved: bool,
     ) -> EngineResult<Vec<StoredBatch>> {
+        self.check_native_generation()?;
         request.validate().map_err(|error| {
             EngineError::InvalidConfig(format!("invalid fetch request: {error}"))
         })?;
@@ -1545,7 +1741,9 @@ impl StreamEngine {
             *seen = true;
             *batches = VecDeque::from(result?);
         }
-        materialize_stored_batches(shard_batches, &selection.merge_order)
+        let result = materialize_stored_batches(shard_batches, &selection.merge_order)?;
+        self.check_native_generation()?;
+        Ok(result)
     }
 
     /// Returns partitions that had local WAL extents during engine recovery.
@@ -1584,7 +1782,10 @@ impl StreamEngine {
     }
 
     pub fn watermarks(&self, topic_partition: TopicPartition) -> EngineResult<PartitionWatermarks> {
-        self.coordinators.watermarks(topic_partition)
+        self.check_native_generation()?;
+        let observed = self.coordinators.watermarks(topic_partition)?;
+        self.check_native_generation()?;
+        Ok(observed)
     }
 
     pub(crate) fn query_lineage_source(
@@ -1609,8 +1810,12 @@ impl StreamEngine {
         topic_partition: TopicPartition,
         producer_id: u128,
     ) -> EngineResult<Option<ProducerProgress>> {
-        self.coordinators
-            .producer_progress(topic_partition, producer_id)
+        self.check_native_generation()?;
+        let observed = self
+            .coordinators
+            .producer_progress(topic_partition, producer_id)?;
+        self.check_native_generation()?;
+        Ok(observed)
     }
 
     /// Looks up the original durable receipt for an idempotent logical event.
@@ -1622,8 +1827,12 @@ impl StreamEngine {
         topic_partition: TopicPartition,
         producer: ProducerIdentity,
     ) -> EngineResult<Option<AppendResponse>> {
-        self.coordinators
-            .idempotent_receipt(topic_partition, producer)
+        self.check_native_generation()?;
+        let observed = self
+            .coordinators
+            .idempotent_receipt(topic_partition, producer)?;
+        self.check_native_generation()?;
+        Ok(observed)
     }
 
     pub fn partition_epochs(
@@ -1685,8 +1894,12 @@ impl StreamEngine {
         topic_partition: TopicPartition,
         transaction_id: u128,
     ) -> EngineResult<AtomicGroupInspection> {
-        self.coordinators
-            .inspect_atomic_group(topic_partition, transaction_id)
+        self.check_native_generation()?;
+        let inspection = self
+            .coordinators
+            .inspect_atomic_group(topic_partition, transaction_id)?;
+        self.check_native_generation()?;
+        Ok(inspection)
     }
 
     /// Syncs a commit marker and makes every chunk in the group visible
@@ -1696,30 +1909,7 @@ impl StreamEngine {
         topic_partition: TopicPartition,
         transaction_id: u128,
     ) -> EngineResult<AtomicGroupInspection> {
-        let mut sink_charge = self
-            .durable_sink
-            .as_ref()
-            .map(DurableSinkDispatcher::reserve_decision)
-            .transpose()?
-            .flatten();
-        let inspection = self.coordinators.finalize_atomic_group(
-            topic_partition,
-            transaction_id,
-            AtomicGroupState::Committed,
-        )?;
-        if let Some(durable_sink) = &self.durable_sink {
-            durable_sink.enqueue_decision(
-                DurableAtomicDecision {
-                    group: DurableAtomicGroup {
-                        topic_partition,
-                        transaction_id,
-                    },
-                    outcome: AtomicGroupState::Committed,
-                },
-                sink_charge.take(),
-            );
-        }
-        Ok(inspection)
+        self.finalize_atomic_group(topic_partition, transaction_id, AtomicGroupState::Committed)
     }
 
     /// Syncs an abort marker. Aborted chunks consume offsets but are never
@@ -1729,17 +1919,28 @@ impl StreamEngine {
         topic_partition: TopicPartition,
         transaction_id: u128,
     ) -> EngineResult<AtomicGroupInspection> {
+        self.finalize_atomic_group(topic_partition, transaction_id, AtomicGroupState::Aborted)
+    }
+
+    /// Finalizes an actual or already decided group while its original native
+    /// generation can still confirm the result.
+    fn finalize_atomic_group(
+        &self,
+        topic_partition: TopicPartition,
+        transaction_id: u128,
+        outcome: AtomicGroupState,
+    ) -> EngineResult<AtomicGroupInspection> {
+        self.check_native_generation()?;
         let mut sink_charge = self
             .durable_sink
             .as_ref()
             .map(DurableSinkDispatcher::reserve_decision)
             .transpose()?
             .flatten();
-        let inspection = self.coordinators.finalize_atomic_group(
-            topic_partition,
-            transaction_id,
-            AtomicGroupState::Aborted,
-        )?;
+        let inspection =
+            self.coordinators
+                .finalize_atomic_group(topic_partition, transaction_id, outcome)?;
+        self.check_native_generation()?;
         if let Some(durable_sink) = &self.durable_sink {
             durable_sink.enqueue_decision(
                 DurableAtomicDecision {
@@ -1747,22 +1948,25 @@ impl StreamEngine {
                         topic_partition,
                         transaction_id,
                     },
-                    outcome: AtomicGroupState::Aborted,
+                    outcome,
                 },
                 sink_charge.take(),
             );
         }
+        self.check_native_generation()?;
         Ok(inspection)
     }
 
     /// Waits without blocking the partition coordinator until `through` is
     /// contiguous under the selected ordered visibility contract.
+    /// The owning native generation must still confirm the result.
     pub fn wait_until_visible(
         &self,
         topic_partition: TopicPartition,
         through: LogicalOffset,
         mode: FetchMode,
     ) -> EngineResult<()> {
+        self.check_native_generation()?;
         let mode = match mode {
             FetchMode::Ordered => VisibilityMode::Ordered,
             FetchMode::Replicated => VisibilityMode::Replicated,
@@ -1773,7 +1977,8 @@ impl StreamEngine {
             }
         };
         self.coordinators
-            .wait_until_visible(topic_partition, through, mode)
+            .wait_until_visible(topic_partition, through, mode)?;
+        self.check_native_generation()
     }
 
     /// Returns the exact next leader-reserved batch a follower can admit.
@@ -1806,6 +2011,34 @@ impl StreamEngine {
         topic_partition: TopicPartition,
         log_start: LogicalOffset,
     ) -> EngineResult<PartitionWatermarks> {
+        #[cfg(unix)]
+        if self.native_generation.is_some() {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let (Some(generation), Some(limits)) =
+                (&self.native_generation, self.native_retention)
+            {
+                return self.truncate_native_retention(
+                    generation,
+                    limits,
+                    topic_partition,
+                    log_start,
+                );
+            }
+            return Err(EngineError::InvalidConfig(
+                "native generation retention is not installed".into(),
+            ));
+        }
+        self.validate_retention_policy(topic_partition, log_start)?;
+        let updated = self.coordinators.truncate(topic_partition, log_start)?;
+        self.collect_garbage(topic_partition, log_start)?;
+        Ok(updated)
+    }
+
+    fn validate_retention_policy(
+        &self,
+        topic_partition: TopicPartition,
+        log_start: LogicalOffset,
+    ) -> EngineResult<()> {
         if let Some(durable_sink) = &self.durable_sink {
             let checkpoint = durable_sink.checkpoint(topic_partition)?;
             if log_start > checkpoint.next_offset {
@@ -1818,12 +2051,11 @@ impl StreamEngine {
         if let Some(guard) = &self.retention_guard {
             guard.validate_advance(topic_partition, log_start)?;
         }
-        let updated = self.coordinators.truncate(topic_partition, log_start)?;
-        self.collect_garbage(topic_partition, log_start)?;
-        Ok(updated)
+        Ok(())
     }
 
     pub fn sync(&self) -> EngineResult<()> {
+        self.check_native_generation()?;
         // Queue one barrier on every physical shard before waiting. Each
         // shard coalesces all writes admitted before its barrier into one
         // shard-local sync operation, while independent shard fsyncs run in
@@ -1848,7 +2080,7 @@ impl StreamEngine {
         {
             first_error = Some(error);
         }
-        first_error.map_or(Ok(()), Err)
+        first_error.map_or_else(|| self.check_native_generation(), Err)
     }
 
     #[must_use]
@@ -3554,6 +3786,128 @@ mod tests {
         );
         drop(state);
         assert_eq!(engine.durable_sink_stats().dirty_partitions, 0);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn native_retention_resumes_durable_sink_on_fresh_and_reopened_partition() {
+        let temp = TempDir::new("native-retention-durable-sink");
+        let mut config = config(&temp.0);
+        config.shard_count = 1;
+        config.virtual_lane_count = 1;
+        config.target_pack_bytes = 1;
+        let limits = crate::NativeGenerationLimits {
+            max_files: 16,
+            max_encoded_snapshot_bytes: 4096,
+            max_pending_tickets: 16,
+            max_recovery_bytes: 1024 * 1024,
+            max_read_calls: 256,
+            read_buffer_bytes: 4096,
+        };
+        let retention = |control| crate::NativeRetentionConfig {
+            limits: crate::NativeRetentionLimits {
+                max_packs: 4,
+                max_prior_checkpoints: 2,
+                max_index_slots_per_shard: 64,
+                max_coordinator_slots: 64,
+            },
+            guard: None,
+            sink: Some(recording_sink_config(
+                control,
+                DurableSinkOptions::default(),
+            )),
+        };
+        let control = Arc::new(RecordingSinkControl::default());
+        let mut engine = StreamEngine::initialize_native_generation_with_retention(
+            config.clone(),
+            limits,
+            retention(&control),
+        )
+        .expect("actual retention-enabled engine");
+        let partition = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
+        engine
+            .create_topic(TopicConfig {
+                topic_id: partition.topic_id,
+                partitions: 1,
+                shards: None,
+            })
+            .expect("durable partition");
+        engine
+            .resume_durable_sink(&[partition])
+            .expect("resume a fresh native partition");
+        engine
+            .append(append_request(1, b"first", None))
+            .expect("first native append");
+        engine
+            .resume_durable_sink(&[partition])
+            .expect("deliver first native record");
+        let first = engine
+            .durable_sink_checkpoint(partition)
+            .expect("recorded sink checkpoint")
+            .expect("configured sink");
+        assert_eq!(first.next_offset, LogicalOffset::new(1));
+        let kept = engine
+            .append(append_request(2, b"kept", None))
+            .expect("second native append");
+        engine
+            .resume_durable_sink(&[partition])
+            .expect("deliver retained native record");
+        assert_eq!(
+            engine
+                .truncate_partition(partition, first.next_offset)
+                .expect("real durable retention")
+                .log_start,
+            first.next_offset
+        );
+        let expected = engine
+            .native_generation_id()
+            .expect("generation available")
+            .expect("original generation");
+        // The general destructor detaches third-party callbacks. Finish
+        // this fixture's worker before reopening the held directory.
+        engine
+            .durable_sink
+            .as_mut()
+            .expect("original sink dispatcher")
+            .join_owned_recovery();
+        drop(engine);
+
+        // A replacement sink starts at the genuine retained checkpoint.
+        let replacement = Arc::new(RecordingSinkControl::default());
+        replacement
+            .state
+            .lock()
+            .expect("replacement state")
+            .checkpoints
+            .insert(partition, first);
+        let reopened = StreamEngine::reopen_native_generation_with_retention(
+            config,
+            limits,
+            retention(&replacement),
+            expected,
+        )
+        .expect("reopen exact retained generation");
+        reopened
+            .resume_durable_sink(&[partition])
+            .expect("replay from the actual retained boundary");
+        let state = replacement.state.lock().expect("actual replay result");
+        assert_eq!(state.appends.len(), 1);
+        let actual = &state.appends[0];
+        assert_eq!(actual.payload.as_ref(), b"kept");
+        assert_eq!(actual.reservation.first_offset, kept.first_offset);
+        assert_eq!(actual.reservation.batch_id, kept.batch_id);
+        assert_eq!(actual.reservation.placement, kept.placement);
+        assert_eq!(
+            state.checkpoints[&partition].next_offset,
+            LogicalOffset::new(2)
+        );
+        assert_eq!(
+            reopened
+                .watermarks(partition)
+                .expect("retained floor")
+                .log_start,
+            first.next_offset
+        );
     }
 
     #[test]
@@ -6852,3 +7206,7 @@ mod tests {
         // native HTTP/status/Describe publication or claim those integrations.
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "engine/tests/native_retention_tests.rs"]
+mod native_retention_tests;

@@ -280,6 +280,43 @@ impl OwnedDirectoryHandle {
         self.validate()
     }
 
+    /// Replaces an exact existing file with a prepared file in this SAME parent.
+    ///
+    /// Both original handles and the root remain retained throughout the native
+    /// source synchronization, rename and directory sync. An
+    /// error can follow a real rename or directory sync; callers must retain
+    /// that uncertainty and both file handles rather than assuming no effect.
+    /// Success invalidates the source's old name and the destination's old inode;
+    /// reopen the final literal name before using a current file handle.
+    /// This supplies storage custody, not content validation or write authority.
+    pub fn replace_file(
+        &self,
+        source: &OwnedFileHandle,
+        destination: &OwnedFileHandle,
+    ) -> Result<()> {
+        self.validate()?;
+        source.validate()?;
+        destination.validate()?;
+        if !Arc::ptr_eq(&self.inner, &source.parent.inner)
+            || !Arc::ptr_eq(&self.inner, &destination.parent.inner)
+            || source.name == destination.name
+        {
+            return Err(DirectoryOwnershipError::IdentityMismatch);
+        }
+        source.file.sync_all()?;
+        rustix::fs::renameat(
+            &self.inner.file,
+            &source.name,
+            &self.inner.file,
+            &destination.name,
+        )
+        .map_err(io::Error::from)?;
+        validate_entry(&self.inner.file, &destination.name, &source.file, false)?;
+        self.inner.file.sync_all()?;
+        validate_entry(&self.inner.file, &destination.name, &source.file, false)?;
+        self.validate()
+    }
+
     /// Publishes under the caller's original absolute recovery expiry.
     ///
     /// Identity and no-replacement policy match `publish_new_file`. Each later
@@ -355,6 +392,49 @@ fn publication_clock(expiry: std::time::Instant) -> Result<()> {
 }
 
 impl OwnedFileHandle {
+    /// Moves this exact single-linked file to an unoccupied name on its held
+    /// parent and settles that directory. An error may follow a real move.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn rename_without_replacement(&mut self, name: std::ffi::OsString) -> Result<()> {
+        component(&name)?;
+        self.validate_single_link()?;
+        let result = rustix::fs::renameat_with(
+            &self.parent.inner.file,
+            &self.name,
+            &self.parent.inner.file,
+            &name,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(io::Error::from);
+        // Settle this same parent even when the call's effect is uncertain.
+        let sync = self.parent.sync();
+        result?;
+        self.name = name;
+        sync?;
+        self.validate_single_link()
+    }
+
+    /// Removes this exact single-linked name and settles the held directory.
+    /// An error may follow a real removal and does not release its intent.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub fn unlink_and_sync(self) -> Result<()> {
+        self.validate_single_link()?;
+        let result = unlinkat(&self.parent.inner.file, &self.name, AtFlags::empty())
+            .map_err(io::Error::from);
+        let sync = self.parent.sync();
+        result?;
+        sync
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn validate_single_link(&self) -> Result<()> {
+        self.validate()?;
+        if self.file.metadata()?.nlink() != 1 {
+            return Err(DirectoryOwnershipError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
     /// Borrowed original parent path for admission before a diagnostic clone.
     pub fn parent_path(&self) -> &Path {
         self.parent.path()
@@ -466,6 +546,59 @@ mod tests {
         ));
         std::fs::create_dir_all(&path).expect("temporary directory");
         path
+    }
+
+    #[test]
+    fn anchored_replacement_refuses_cross_parent_and_stale_handles() {
+        use std::io::Write;
+        let path = temporary();
+        let owner = DirectoryOwnership::acquire(&path).expect("actual original root lease");
+        let root = owner.root_handle().expect("same actual anchored parent");
+        let old = root
+            .open_file(OsStr::new("ledger"), OwnedFileAccess::CreateNew)
+            .expect("real old committed file");
+        old.file()
+            .write_all(b"old committed bytes")
+            .expect("actual old write");
+        old.file().sync_all().expect("actual old file sync");
+        root.sync().expect("actual original parent sync");
+        let candidate = root
+            .open_file(OsStr::new("pending"), OwnedFileAccess::CreateNew)
+            .expect("real candidate file");
+        candidate
+            .file()
+            .write_all(b"new committed bytes")
+            .expect("actual candidate write");
+        let child = root
+            .open_directory(OsStr::new("other"), true)
+            .expect("different actual parent");
+        assert!(child.replace_file(&candidate, &old).is_err());
+        assert_eq!(
+            std::fs::read(path.join("ledger")).expect("old bytes retained"),
+            b"old committed bytes"
+        );
+        root.replace_file(&candidate, &old)
+            .expect("same-parent real atomic replacement and sync");
+        assert!(!path.join("pending").exists());
+        assert_eq!(
+            std::fs::read(path.join("ledger")).expect("actual replacement"),
+            b"new committed bytes"
+        );
+        assert!(
+            old.validate().is_err(),
+            "old inode does not become new ledger authority"
+        );
+        assert!(candidate.validate().is_err(), "old temporary name is gone");
+        assert!(
+            root.replace_file(&candidate, &old).is_err(),
+            "stale retry cannot rename another object"
+        );
+        drop(candidate);
+        drop(old);
+        drop(child);
+        drop(root);
+        drop(owner);
+        std::fs::remove_dir_all(path).expect("remove owned native fixture");
     }
 
     #[test]

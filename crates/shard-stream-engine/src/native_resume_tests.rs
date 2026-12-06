@@ -104,7 +104,8 @@ fn limits() -> NativeResumeLimits {
 }
 fn native_limits() -> NativeRecoveryLimits {
     NativeRecoveryLimits {
-        max_files: 128,
+        // Four root probes at journal reopen and five at one shard reopen.
+        max_files: 128 + crate::generation::ROOT_MARKERS.len() + 9,
         max_entries: 1_000_000,
         max_read_bytes: 128 << 20,
         max_declared_bytes: 128 << 20,

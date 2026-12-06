@@ -38,7 +38,7 @@ const GROUP_COMMIT_KIND: u8 = 7;
 const GROUP_ABORT_KIND: u8 = 8;
 const CREATE_PARTITION_KIND: u8 = 9;
 const UPDATE_REPLICATION_POLICY_KIND: u8 = 10;
-const TRUNCATE_CHECKPOINT_KIND: u8 = 11;
+pub(crate) const TRUNCATE_CHECKPOINT_KIND: u8 = 11;
 
 pub const DIGEST_XXH3_128: u8 = 1;
 
@@ -114,11 +114,37 @@ pub struct RecoveredJournal {
 pub struct CoordinatorJournal {
     path: PathBuf,
     file: File,
+    prefix: Option<crate::NativePrefixWriter>,
+    pending_prefixes: Vec<Box<dyn crate::NativePrefixTicket>>,
 }
 
 impl CoordinatorJournal {
     pub fn open(path: impl AsRef<Path>) -> StorageResult<(Self, RecoveredJournal)> {
-        let path = path.as_ref().to_path_buf();
+        Self::open_inner(path.as_ref(), None)
+    }
+
+    /// Open only after the composing owner has nonrepairingly validated all
+    /// committed native prefixes under its original directory and shard leases.
+    pub fn open_with_prefix(
+        path: impl AsRef<Path>,
+        observer: std::sync::Arc<dyn crate::NativePrefixObserver>,
+    ) -> StorageResult<(Self, RecoveredJournal)> {
+        Self::open_inner(path.as_ref(), Some(observer))
+    }
+
+    fn open_inner(
+        path: &Path,
+        observer: Option<std::sync::Arc<dyn crate::NativePrefixObserver>>,
+    ) -> StorageResult<(Self, RecoveredJournal)> {
+        let path = path.to_path_buf();
+        if observer.is_none()
+            && let Some(parent) = path.parent()
+        {
+            crate::prefix::refuse_unobserved_root(parent)?;
+        }
+        if let Some(observer) = &observer {
+            observer.before_create(crate::NativePrefixFile::Coordinator)?;
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -128,9 +154,38 @@ impl CoordinatorJournal {
             .read(true)
             .write(true)
             .open(&path)?;
-        let recovered = scan_and_repair(&path, &mut file)?;
+        let scanner = observer
+            .as_ref()
+            .map(|observer| observer.open_recovery(crate::NativePrefixFile::Coordinator, &file))
+            .transpose()?;
+        let recovered = scan_and_repair_observed(&path, &mut file, scanner)?;
         file.seek(SeekFrom::End(0))?;
-        Ok((Self { path, file }, recovered))
+        if let Some(parent) = path.parent()
+            && observer.is_some()
+        {
+            File::open(parent)?.sync_all()?;
+        }
+        let mut prefix = observer
+            .map(|observer| {
+                crate::NativePrefixWriter::open(
+                    crate::NativePrefixFile::Coordinator,
+                    &file,
+                    observer,
+                )
+            })
+            .transpose()?;
+        if let Some(prefix) = &mut prefix {
+            prefix.settle_recovered(&file)?;
+        }
+        Ok((
+            Self {
+                path,
+                file,
+                prefix,
+                pending_prefixes: Vec::new(),
+            },
+            recovered,
+        ))
     }
 
     /// Continues the native journal with a caller-retained writable descriptor.
@@ -142,15 +197,56 @@ impl CoordinatorJournal {
         path: PathBuf,
         mut file: File,
     ) -> StorageResult<(Self, RecoveredJournal)> {
+        if let Some(parent) = path.parent() {
+            crate::prefix::refuse_unobserved_root(parent)?;
+        }
         let recovered = scan_and_repair(&path, &mut file)?;
         file.seek(SeekFrom::End(0))?;
-        Ok((Self { path, file }, recovered))
+        Ok((
+            Self {
+                path,
+                file,
+                prefix: None,
+                pending_prefixes: Vec::new(),
+            },
+            recovered,
+        ))
     }
 
     /// Continues an admitted writable descriptor using the original absolute E.
     /// Native decoding and tail repair remain unchanged; no owner is inferred.
     #[cfg(unix)]
     pub fn open_existing_file_until(
+        path: PathBuf,
+        file: File,
+        expiry: std::time::Instant,
+    ) -> StorageResult<(Self, RecoveredJournal)> {
+        Self::open_existing_with_namespace_admission_until(path, file, expiry, |_| Ok(()))
+    }
+
+    /// Continues the retained journal under the same expiry and work allowance.
+    /// Every namespace operation is admitted before native repair. The marker
+    /// checks remain mandatory, even when the caller grants all requested work.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn open_existing_with_namespace_admission_until(
+        path: PathBuf,
+        file: File,
+        expiry: std::time::Instant,
+        admit: impl FnMut(crate::NativeNamespaceProbe<'_>) -> StorageResult<()>,
+    ) -> StorageResult<(Self, RecoveredJournal)> {
+        if let Some(parent) = path.parent() {
+            crate::prefix::refuse_unobserved_root_admitted(
+                parent,
+                || recovery_journal_clock(expiry),
+                admit,
+            )?;
+        }
+        Self::scan_existing_file_until(path, file, expiry)
+    }
+
+    #[cfg(unix)]
+    fn scan_existing_file_until(
         path: PathBuf,
         mut file: File,
         expiry: std::time::Instant,
@@ -160,27 +256,106 @@ impl CoordinatorJournal {
         recovery_journal_clock(expiry)?;
         file.seek(SeekFrom::End(0))?;
         recovery_journal_clock(expiry)?;
-        Ok((Self { path, file }, recovered))
+        Ok((
+            Self {
+                path,
+                file,
+                prefix: None,
+                pending_prefixes: Vec::new(),
+            },
+            recovered,
+        ))
     }
 
     pub fn append(&mut self, event: &JournalEvent, sync: bool) -> StorageResult<()> {
+        self.append_inner(event, sync, false)
+    }
+
+    /// Observe the actual encoded coordinator prefix only after this exact
+    /// checkpoint's forced native sync and original observer settlement.
+    /// This neutral observation supplies no engine/canonical retention authority.
+    pub fn append_checkpoint_with_prefix(
+        &mut self,
+        event: &JournalEvent,
+    ) -> StorageResult<crate::NativePrefixDigest> {
+        if self.prefix.is_none() || !matches!(event, JournalEvent::TruncateCheckpoint { .. }) {
+            return Err(StorageError::InvalidInput(
+                "observed checkpoint requires its actual native writer".into(),
+            ));
+        }
+        self.append_inner(event, true, true)?;
+        self.prefix
+            .as_ref()
+            .map(crate::NativePrefixWriter::observed_prefix)
+            .ok_or_else(|| {
+                StorageError::InvalidInput("observed checkpoint writer disappeared".into())
+            })
+    }
+
+    fn append_inner(
+        &mut self,
+        event: &JournalEvent,
+        sync: bool,
+        observed_checkpoint: bool,
+    ) -> StorageResult<()> {
+        if self.prefix.is_some()
+            && !observed_checkpoint
+            && matches!(
+                event,
+                JournalEvent::Truncate { .. } | JournalEvent::TruncateCheckpoint { .. }
+            )
+        {
+            return Err(StorageError::InvalidInput(
+                "native generation retention is not installed".into(),
+            ));
+        }
         let encoded = encode_event(event)?;
+        let mut prefix_write =
+            if let Some(prefix) = &self.prefix {
+                self.pending_prefixes.try_reserve(1).map_err(|_| {
+                    StorageError::LimitExceeded("journal prefix ticket allocation failed".into())
+                })?;
+                Some(prefix.reserve(u64::try_from(encoded.len()).map_err(|_| {
+                    StorageError::LimitExceeded("journal frame exceeds u64".into())
+                })?)?)
+            } else {
+                None
+            };
         let start = self.file.seek(SeekFrom::End(0))?;
+        if let Some(write) = &mut prefix_write {
+            write.enter()?;
+        }
         if let Err(error) = self.file.write_all(&encoded) {
             let _ = self.file.set_len(start);
             return Err(error.into());
         }
         self.file.flush()?;
+        if let (Some(prefix), Some(write)) = (&mut self.prefix, prefix_write) {
+            self.pending_prefixes
+                .push(prefix.written(write, &[&encoded])?);
+        }
         if sync {
-            self.file.sync_data()?;
+            self.sync()?;
         }
         Ok(())
     }
 
     pub fn sync(&mut self) -> StorageResult<()> {
-        self.file.flush()?;
-        self.file.sync_data()?;
-        Ok(())
+        let result = (|| {
+            self.file.flush()?;
+            self.file.sync_data()?;
+            for ticket in &mut self.pending_prefixes {
+                ticket.settle_after_sync()?;
+            }
+            self.pending_prefixes.clear();
+            Ok(())
+        })();
+        if result.is_err()
+            && let Some(prefix) = &self.prefix
+        {
+            prefix.failed();
+        }
+        result
     }
 
     #[must_use]
@@ -190,19 +365,45 @@ impl CoordinatorJournal {
 }
 
 fn scan_and_repair(path: &Path, file: &mut File) -> StorageResult<RecoveredJournal> {
-    let file_len = file.metadata()?.len();
+    scan_and_repair_observed(path, file, None)
+}
+
+fn scan_and_repair_observed(
+    path: &Path,
+    file: &mut File,
+    mut scanner: Option<Box<dyn crate::NativePrefixRecovery>>,
+) -> StorageResult<RecoveredJournal> {
+    let file_len = match &scanner {
+        Some(scanner) => scanner.source_bytes(),
+        None => file.metadata()?.len(),
+    };
     let mut offset = 0u64;
     let mut events = Vec::new();
+    if let Some(scanner) = &mut scanner {
+        scanner.admit_retained_capacity()?;
+        events
+            .try_reserve_exact(scanner.frame_limit())
+            .map_err(|_| {
+                StorageError::LimitExceeded(
+                    "native admitted journal events allocation failed".into(),
+                )
+            })?;
+    }
     let mut repaired_partial_tail = false;
     while offset < file_len {
         if file_len - offset < PREFIX_LEN as u64 {
+            if let Some(scanner) = &mut scanner {
+                scanner.before_repair(offset)?;
+            }
             file.set_len(offset)?;
             repaired_partial_tail = true;
             break;
         }
-        file.seek(SeekFrom::Start(offset))?;
+        if scanner.is_none() {
+            file.seek(SeekFrom::Start(offset))?;
+        }
         let mut prefix = [0u8; PREFIX_LEN];
-        file.read_exact(&mut prefix)?;
+        crate::prefix::recovery_read(file, &mut scanner, &mut prefix, offset)?;
         validate_prefix(path, offset, &prefix)?;
         let body_len = u32::from_le_bytes(prefix[8..12].try_into().expect("body length")) as usize;
         if body_len > MAX_EVENT_BYTES {
@@ -220,13 +421,23 @@ fn scan_and_repair(path: &Path, file: &mut File) -> StorageResult<RecoveredJourn
             .checked_add(frame_len as u64)
             .is_none_or(|end| end > file_len)
         {
+            if let Some(scanner) = &mut scanner {
+                scanner.before_repair(offset)?;
+            }
             file.set_len(offset)?;
             repaired_partial_tail = true;
             break;
         }
-        let mut frame = vec![0u8; frame_len];
+        let mut frame = crate::prefix::recovery_frame(&mut scanner, frame_len)?;
         frame[..PREFIX_LEN].copy_from_slice(&prefix);
-        file.read_exact(&mut frame[PREFIX_LEN..])?;
+        crate::prefix::recovery_read(
+            file,
+            &mut scanner,
+            &mut frame[PREFIX_LEN..],
+            offset.checked_add(PREFIX_LEN as u64).ok_or_else(|| {
+                StorageError::LimitExceeded("native recovery body offset overflow".into())
+            })?,
+        )?;
         let expected_crc =
             u32::from_le_bytes(frame[frame_len - CRC_LEN..].try_into().expect("CRC width"));
         if crc32fast::hash(&frame[..frame_len - CRC_LEN]) != expected_crc {
@@ -244,6 +455,9 @@ fn scan_and_repair(path: &Path, file: &mut File) -> StorageResult<RecoveredJourn
             &frame[PREFIX_LEN..frame_len - CRC_LEN],
         )?);
         offset += frame_len as u64;
+    }
+    if let Some(scanner) = &mut scanner {
+        scanner.finish(file)?;
     }
     Ok(RecoveredJournal {
         events,

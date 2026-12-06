@@ -7,6 +7,14 @@ mod durable_sink;
 mod engine;
 mod engine_handle;
 mod error;
+#[cfg(unix)]
+mod generation;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use engine::NativeRetentionFailure;
+#[cfg(unix)]
+pub use generation::{NativeGenerationId, NativeGenerationLimits};
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub use generation::{NativeRetentionConfig, NativeRetentionLimits};
 mod query_lineage;
 #[cfg(unix)]
 mod recovery_archived;
