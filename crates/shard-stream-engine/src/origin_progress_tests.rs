@@ -85,8 +85,10 @@ fn policy() -> NativeOriginProgressBudget {
 fn recovery_limits() -> NativeRecoveryLimits {
     NativeRecoveryLimits {
         // Complete one-pack history has at most four extents (including the
-        // unresolved tail): read/restore/engine/journal reserve 82+17*packs+8*N.
-        max_files: 82 + 17 + 8 * 4,
+        // unresolved tail). Add the actual native-generation root probes to
+        // the existing read/restore/engine/journal allowance.
+        // Four root probes at journal reopen and five at one shard reopen.
+        max_files: 82 + 17 + 8 * 4 + crate::generation::ROOT_MARKERS.len() + 9,
         max_entries: 1_000_000,
         max_read_bytes: 128 << 20,
         max_declared_bytes: 128 << 20,

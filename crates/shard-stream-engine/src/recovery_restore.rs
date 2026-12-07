@@ -638,16 +638,19 @@ impl OwnedRecoveryStorage {
     ) -> Result<(shardlog::CoordinatorJournal, shardlog::RecoveredJournal)> {
         self.attempt.clock()?;
         let a = &mut self.attempt;
+        let mut namespace = a.namespace_allowance(false)?;
+        let reserved = namespace.usage;
         a.charge(
-            2,
-            2,
+            reserved.files.checked_add(2).ok_or_else(limited)?,
+            reserved.entries.checked_add(2).ok_or_else(limited)?,
             a.limits
                 .max_path_bytes
                 .checked_mul(4)
                 .and_then(|n| n.checked_add(1024))
+                .and_then(|n| n.checked_add(reserved.declared_bytes))
                 .ok_or_else(limited)?,
             0,
-            1024,
+            reserved.work_bytes.checked_add(1024).ok_or_else(limited)?,
         )?;
         let file = if let Some(source) = a
             .sources
@@ -682,8 +685,12 @@ impl OwnedRecoveryStorage {
                 file.file().try_clone().map_err(StorageError::from)?,
             )
         };
-        let result =
-            shardlog::CoordinatorJournal::open_existing_file_until(file.0, file.1, a.expiry)?;
+        let result = shardlog::CoordinatorJournal::open_existing_with_namespace_admission_until(
+            file.0,
+            file.1,
+            a.expiry,
+            |probe| namespace.admit(probe),
+        )?;
         a.clock()?;
         Ok(result)
     }

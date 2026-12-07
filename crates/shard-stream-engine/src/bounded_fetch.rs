@@ -507,6 +507,9 @@ impl EngineHandle {
             Ok(usage) => usage,
             Err(error) => return Err(scope.fail(error.into())),
         };
+        if let Err(error) = self.check_native_generation() {
+            return Err(scope.fail(error.into()));
+        }
         let batches = std::mem::take(&mut scope.converted);
         Ok(NativeFetchResult { batches, usage })
     }
@@ -584,6 +587,7 @@ fn run(
     scope: &mut Scope,
 ) -> Result<(), NativeFetchFailure> {
     budget.check()?;
+    owner.check_native_generation()?;
     request
         .validate()
         .map_err(|error| EngineError::InvalidConfig(format!("invalid fetch request: {error}")))?;
@@ -744,6 +748,7 @@ fn run(
         scope.materialized.push_back(batch);
         budget.check()?;
     }
+    owner.check_native_generation()?;
     Ok(())
 }
 fn dispatch(error: BoundedFetchDispatchError, scope: &mut Scope) -> NativeFetchFailure {

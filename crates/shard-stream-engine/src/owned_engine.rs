@@ -569,6 +569,9 @@ impl Opening {
             retention_guard: self.retention_guard.take(),
             durable_sink: self.sink.take(),
             directory_ownership: Some(Arc::clone(self.storage.recovery_owner())),
+            native_generation: None,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            native_retention: None,
         });
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let owned_gc = self.storage.recovery_gc_policy()?;

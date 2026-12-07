@@ -7,6 +7,9 @@ one ordered logical stream to producers and consumers.
 This public distribution includes:
 
 - restart-durable extent-pack storage with checksums and partial-tail recovery;
+- an explicit content-bound native generation profile with validated reopen
+  (initial local RF1 scope and retention requirements are documented in
+  [`docs/NATIVE-GENERATION.md`](docs/NATIVE-GENERATION.md));
 - bounded, shard-owned append queues and grouped shard-local fsync;
 - ordered and completion-order fetch;
 - idempotent producer epochs, sequences, and stable event IDs;

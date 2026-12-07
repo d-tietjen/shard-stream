@@ -14,6 +14,9 @@ impl Scope {
         b: &mut PinnedShardAppendBudget,
         c: &dyn PinnedShardAppendChecks,
     ) -> Result<(), PinnedShardAppendFailure> {
+        if store.prefix_observer.is_some() {
+            return Err(PinnedShardAppendFailure::Refused);
+        }
         self.check(b, c)?;
         let next = b
             .usage
@@ -1078,6 +1081,7 @@ impl Scope {
                 file,
                 bytes: 0,
                 opened_at: Instant::now(),
+                prefix: None,
             },
         );
         self.rotations[index].retired = Some(old);

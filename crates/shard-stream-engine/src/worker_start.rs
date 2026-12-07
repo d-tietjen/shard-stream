@@ -317,6 +317,9 @@ impl Start {
             stores: LaneStores {
                 primary,
                 tier: self.tier.take(),
+                generation: None,
+                #[cfg(all(test, unix))]
+                test_control: None,
             },
             receiver,
             append_linger: config.append_linger,

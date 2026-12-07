@@ -18,7 +18,14 @@ use xxhash_rust::xxh3::{xxh3_64, xxh3_64_with_seed};
 
 use crate::codec::{Decoder, push_u32, push_u64, push_u128};
 use crate::journal::{AtomicGroupSequence, DIGEST_XXH3_128, ProducerSequence};
+use crate::{
+    NativeNamespaceProbe, NativePrefixObserver, NativePrefixTicket, NativePrefixWrite,
+    NativePrefixWriter,
+};
 use crate::{StorageError, StorageResult};
+
+#[path = "extent_prefix.rs"]
+mod prefix;
 
 #[path = "extent_durability.rs"]
 mod durability;
@@ -230,6 +237,7 @@ struct ActivePack {
     file: File,
     bytes: u64,
     opened_at: Instant,
+    prefix: Option<NativePrefixWriter>,
 }
 
 #[derive(Debug)]
@@ -382,6 +390,8 @@ pub struct ShardStore {
     by_batch: HashMap<(TopicPartition, BatchId), ExtentLocation>,
     pack_paths: BTreeMap<u64, PathBuf>,
     read_buffer_pool: ReadBufferPool,
+    prefix_observer: Option<Arc<dyn NativePrefixObserver>>,
+    pending_prefixes: Vec<Box<dyn NativePrefixTicket>>,
 }
 
 impl ShardStore {
@@ -395,7 +405,7 @@ impl ShardStore {
     }
 
     pub fn open(config: ShardStoreConfig) -> StorageResult<Self> {
-        Self::open_inner(config, None)
+        Self::open_inner(config, None, None, |_| Ok(()))
     }
 
     /// Continues with the SAME native lock held during a pre-open census.
@@ -405,7 +415,7 @@ impl ShardStore {
         guard: ShardRecoveryGuard,
     ) -> StorageResult<Self> {
         guard.validate(&config.directory)?;
-        Self::open_inner(config, Some(guard.file))
+        Self::open_inner(config, Some(guard.file), None, |_| Ok(()))
     }
 
     /// Continues the same native lease while the recovery owner retains it.
@@ -419,11 +429,17 @@ impl ShardStore {
         guard: &ShardRecoveryGuard,
     ) -> StorageResult<Self> {
         guard.validate(&config.directory)?;
-        Self::open_inner(config, Some(guard.file.try_clone()?))
+        Self::open_inner(config, Some(guard.file.try_clone()?), None, |_| Ok(()))
     }
 
-    fn open_inner(config: ShardStoreConfig, held_lock: Option<File>) -> StorageResult<Self> {
+    fn open_inner(
+        config: ShardStoreConfig,
+        held_lock: Option<File>,
+        prefix_observer: Option<Arc<dyn NativePrefixObserver>>,
+        admit: impl FnMut(NativeNamespaceProbe<'_>) -> StorageResult<()>,
+    ) -> StorageResult<Self> {
         config.validate()?;
+        prefix::check_open(&config.directory, prefix_observer.is_some(), admit)?;
         let directory_existed = config.directory.exists();
         fs::create_dir_all(&config.directory)?;
         if !directory_existed && let Some(parent) = config.directory.parent() {
@@ -454,16 +470,22 @@ impl ShardStore {
         }
         cleanup_pending_pack_deletions(&config.directory)?;
         let mut pack_paths = discover_packs(&config.directory)?;
-        if pack_paths.is_empty() {
+        let created_pack = if pack_paths.is_empty() {
             let path = pack_path(&config.directory, 0);
-            OpenOptions::new()
+            if let Some(observer) = &prefix_observer {
+                observer.before_create(prefix::file_key(config.shard_id, 0))?;
+            }
+            let file = OpenOptions::new()
                 .create_new(true)
                 .read(true)
                 .write(true)
                 .open(&path)?;
             pack_paths.insert(0, path);
             sync_directory(&config.directory)?;
-        }
+            Some(file)
+        } else {
+            None
+        };
 
         let last_sequence = *pack_paths.last_key_value().expect("pack map is nonempty").0;
         let mut index: HashMap<TopicPartition, Vec<ExtentLocation>> = HashMap::new();
@@ -471,17 +493,41 @@ impl ShardStore {
         for (&sequence, path) in &pack_paths {
             let permit_tail_repair = sequence == last_sequence;
             scan_pack(
-                path,
-                sequence,
-                config.shard_id,
-                config.max_batch_bytes,
-                permit_tail_repair,
+                PackRecovery {
+                    path,
+                    sequence,
+                    shard: config.shard_id,
+                    max_batch_bytes: config.max_batch_bytes,
+                    permit_tail_repair,
+                },
                 &mut index,
                 &mut by_batch,
+                prefix_observer.as_ref(),
             )?;
         }
+        if let (Some(observer), Some(file)) = (&prefix_observer, created_pack) {
+            observer.after_pack_create(prefix::file_key(config.shard_id, 0), &file)?;
+        }
         for locations in index.values_mut() {
+            if let Some(observer) = &prefix_observer {
+                observer.before_recovery_sort(locations.len())?;
+            }
             locations.sort_by_key(|location| location.reservation.first_offset);
+        }
+
+        // Native recovery can expose previously unacknowledged complete
+        // records, including cached producer successes. Settle their actual
+        // recovered prefixes before returning ANY catalog to the engine.
+        if let Some(observer) = &prefix_observer {
+            for (&sequence, path) in pack_paths.range(..last_sequence) {
+                let actual = OpenOptions::new().read(true).write(true).open(path)?;
+                let mut prefix = NativePrefixWriter::open(
+                    prefix::file_key(config.shard_id, sequence),
+                    &actual,
+                    Arc::clone(observer),
+                )?;
+                prefix.settle_recovered(&actual)?;
+            }
         }
 
         let active_path = pack_paths
@@ -493,6 +539,19 @@ impl ShardStore {
             .write(true)
             .open(&active_path)?;
         let active_bytes = active_file.metadata()?.len();
+        let mut active_prefix = prefix_observer
+            .as_ref()
+            .map(|observer| {
+                NativePrefixWriter::open(
+                    prefix::file_key(config.shard_id, last_sequence),
+                    &active_file,
+                    Arc::clone(observer),
+                )
+            })
+            .transpose()?;
+        if let Some(prefix) = &mut active_prefix {
+            prefix.settle_recovered(&active_file)?;
+        }
         let store_token = NEXT_STORE_TOKEN
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |token| {
                 token.checked_add(1)
@@ -508,11 +567,14 @@ impl ShardStore {
                 file: active_file,
                 bytes: active_bytes,
                 opened_at: Instant::now(),
+                prefix: active_prefix,
             },
             index,
             by_batch,
             pack_paths,
             read_buffer_pool: ReadBufferPool::new(),
+            prefix_observer,
+            pending_prefixes: Vec::new(),
         })
     }
 
@@ -520,7 +582,7 @@ impl ShardStore {
     /// No clock, ownership or serving permission is created by this storage API.
     #[cfg(unix)]
     pub fn open_until(config: ShardStoreConfig, expiry: Instant) -> StorageResult<Self> {
-        Self::open_inner_until(config, None, expiry)
+        Self::open_inner_until(config, None, expiry, |_| Ok(()))
     }
 
     /// Continues the SAME native lease, checking E across pack scan/repair phases.
@@ -533,7 +595,34 @@ impl ShardStore {
         recovery_gc_clock(expiry)?;
         guard.validate(&config.directory)?;
         recovery_gc_clock(expiry)?;
-        Self::open_inner_until(config, Some(guard.file.try_clone()?), expiry)
+        Self::open_inner_until(config, Some(guard.file.try_clone()?), expiry, |_| Ok(()))
+    }
+
+    /// Opens through the existing shard lease, if any. Every actual namespace
+    /// probe consumes the caller's original allowance before opening or repairing
+    /// the native store. Admission cannot replace the marker checks.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn open_with_namespace_admission(
+        config: ShardStoreConfig,
+        guard: Option<&ShardRecoveryGuard>,
+        expiry: Option<Instant>,
+        admit: impl FnMut(NativeNamespaceProbe<'_>) -> StorageResult<()>,
+    ) -> StorageResult<Self> {
+        if let Some(expiry) = expiry {
+            recovery_gc_clock(expiry)?;
+        }
+        let held = if let Some(guard) = guard {
+            guard.validate(&config.directory)?;
+            Some(guard.file.try_clone()?)
+        } else {
+            None
+        };
+        if let Some(expiry) = expiry {
+            Self::open_inner_until(config, held, expiry, admit)
+        } else {
+            Self::open_inner(config, held, None, admit)
+        }
     }
 
     #[cfg(unix)]
@@ -541,9 +630,11 @@ impl ShardStore {
         config: ShardStoreConfig,
         held_lock: Option<File>,
         expiry: Instant,
+        admit: impl FnMut(NativeNamespaceProbe<'_>) -> StorageResult<()>,
     ) -> StorageResult<Self> {
         recovery_gc_clock(expiry)?;
         config.validate()?;
+        prefix::check_open_until(&config.directory, expiry, admit)?;
         recovery_gc_clock(expiry)?;
         let directory_existed = config.directory.exists();
         recovery_gc_clock(expiry)?;
@@ -647,11 +738,14 @@ impl ShardStore {
                 file: active_file,
                 bytes: active_bytes,
                 opened_at: Instant::now(),
+                prefix: None,
             },
             index,
             by_batch,
             pack_paths,
             read_buffer_pool: ReadBufferPool::new(),
+            prefix_observer: None,
+            pending_prefixes: Vec::new(),
         };
         recovery_gc_clock(expiry)?;
         Ok(result)
@@ -744,6 +838,7 @@ impl ShardStore {
             self.validate_append(extent.reservation, &extent.payload)?;
             validate_prepared_group_key(&mut group_keys, extent.reservation)?;
         }
+        let mut prefix_writes = self.reserve_prefix_group(prepared)?;
 
         let mut first = 0usize;
         while first < prepared.len() {
@@ -767,7 +862,10 @@ impl ShardStore {
                 |index| prepared[index].encoded.frame_len,
             )?;
             debug_assert!(end > first);
-            self.append_prepared_segment(&prepared[first..end])?;
+            self.append_prepared_segment(
+                &prepared[first..end],
+                prefix_writes.get_mut(first..end).unwrap_or(&mut []),
+            )?;
             first = end;
         }
         if sync && !prepared.is_empty() {
@@ -806,6 +904,7 @@ impl ShardStore {
         encoded: &EncodedExtent,
         sync: bool,
     ) -> StorageResult<()> {
+        let mut prefix_write = self.reserve_prefix_encoded(encoded.frame_len)?;
         let key = (
             TopicPartition::new(reservation.topic_id, reservation.partition_id),
             reservation.batch_id,
@@ -822,6 +921,9 @@ impl ShardStore {
 
         let frame_offset = self.active.bytes;
         self.active.file.seek(SeekFrom::Start(frame_offset))?;
+        if let Some(write) = &mut prefix_write {
+            write.enter()?;
+        }
         if let Err(error) = write_extent_frame(
             &mut self.active.file,
             &encoded.header,
@@ -832,8 +934,12 @@ impl ShardStore {
             return Err(error.into());
         }
         self.active.file.flush()?;
+        if let (Some(prefix), Some(write)) = (&mut self.active.prefix, prefix_write) {
+            self.pending_prefixes
+                .push(prefix.written(write, &[&encoded.header, payload, &encoded.checksum])?);
+        }
         if sync {
-            self.active.file.sync_data()?;
+            self.sync()?;
         }
         self.active.bytes = self
             .active
@@ -865,7 +971,11 @@ impl ShardStore {
         Ok(())
     }
 
-    fn append_prepared_segment(&mut self, prepared: &[&PreparedExtent]) -> StorageResult<()> {
+    fn append_prepared_segment(
+        &mut self,
+        prepared: &[&PreparedExtent],
+        prefix_writes: &mut [Option<NativePrefixWrite>],
+    ) -> StorageResult<()> {
         let frame_offset = self.active.bytes;
         self.active.file.seek(SeekFrom::Start(frame_offset))?;
         let mut slices = Vec::with_capacity(prepared.len().saturating_mul(3));
@@ -874,11 +984,29 @@ impl ShardStore {
             slices.push(IoSlice::new(&extent.payload));
             slices.push(IoSlice::new(&extent.encoded.checksum));
         }
+        for write in prefix_writes.iter_mut().flatten() {
+            write.enter()?;
+        }
         if let Err(error) = write_all_vectored(&mut self.active.file, &mut slices) {
             let _ = self.active.file.set_len(frame_offset);
             return Err(error.into());
         }
         self.active.file.flush()?;
+        if let Some(prefix) = &mut self.active.prefix {
+            for (extent, write) in prepared.iter().zip(prefix_writes) {
+                let write = write.take().ok_or_else(|| {
+                    StorageError::InvalidInput("native prefix reservation missing".into())
+                })?;
+                self.pending_prefixes.push(prefix.written(
+                    write,
+                    &[
+                        &extent.encoded.header,
+                        &extent.payload,
+                        &extent.encoded.checksum,
+                    ],
+                )?);
+            }
+        }
 
         let mut next_frame_offset = frame_offset;
         for extent in prepared {
@@ -1048,9 +1176,15 @@ impl ShardStore {
     }
 
     pub fn sync(&mut self) -> StorageResult<()> {
-        self.active.file.flush()?;
-        self.active.file.sync_data()?;
-        Ok(())
+        let result = (|| {
+            self.active.file.flush()?;
+            self.active.file.sync_data()?;
+            self.settle_prefixes()
+        })();
+        if result.is_err() {
+            self.fail_prefixes();
+        }
+        result
     }
 
     pub fn sealed_packs(&self) -> StorageResult<Vec<SealedPack>> {
@@ -1092,6 +1226,7 @@ impl ShardStore {
         &mut self,
         log_starts: &HashMap<TopicPartition, LogicalOffset>,
     ) -> StorageResult<GarbageCollectionStats> {
+        self.refuse_prefix_retirement()?;
         let removable = self
             .pack_paths
             .range(..self.active.sequence)
@@ -1147,6 +1282,7 @@ impl ShardStore {
         log_starts: &HashMap<TopicPartition, LogicalOffset>,
         expiry: Instant,
     ) -> StorageResult<GarbageCollectionStats> {
+        self.refuse_prefix_retirement()?;
         recovery_gc_clock(expiry)?;
         let mut removable = Vec::new();
         for (&sequence, path) in self.pack_paths.range(..self.active.sequence) {
@@ -1224,14 +1360,16 @@ impl ShardStore {
     }
 
     fn rotate(&mut self) -> StorageResult<()> {
-        self.active.file.flush()?;
-        self.active.file.sync_data()?;
+        self.sync()?;
         let sequence = self
             .active
             .sequence
             .checked_add(1)
             .ok_or_else(|| StorageError::LimitExceeded("pack sequence exhausted".into()))?;
         let path = pack_path(&self.config.directory, sequence);
+        if let Some(observer) = &self.prefix_observer {
+            observer.before_create(prefix::file_key(self.config.shard_id, sequence))?;
+        }
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)
@@ -1239,11 +1377,26 @@ impl ShardStore {
             .open(&path)?;
         self.pack_paths.insert(sequence, path.clone());
         sync_directory(&self.config.directory)?;
+        if let Some(observer) = &self.prefix_observer {
+            observer.after_pack_create(prefix::file_key(self.config.shard_id, sequence), &file)?;
+        }
+        let active_prefix = self
+            .prefix_observer
+            .as_ref()
+            .map(|observer| {
+                NativePrefixWriter::open(
+                    prefix::file_key(self.config.shard_id, sequence),
+                    &file,
+                    Arc::clone(observer),
+                )
+            })
+            .transpose()?;
         self.active = ActivePack {
             sequence,
             file,
             bytes: 0,
             opened_at: Instant::now(),
+            prefix: active_prefix,
         };
         Ok(())
     }
@@ -1704,22 +1857,54 @@ pub(crate) fn decode_extent_header(
     })
 }
 
-fn scan_pack(
-    path: &Path,
-    pack_sequence: u64,
-    expected_shard: ShardId,
+struct PackRecovery<'a> {
+    path: &'a Path,
+    sequence: u64,
+    shard: ShardId,
     max_batch_bytes: usize,
     permit_tail_repair: bool,
+}
+
+fn scan_pack(
+    input: PackRecovery<'_>,
     index: &mut HashMap<TopicPartition, Vec<ExtentLocation>>,
     by_batch: &mut HashMap<(TopicPartition, BatchId), ExtentLocation>,
+    observer: Option<&Arc<dyn NativePrefixObserver>>,
 ) -> StorageResult<()> {
+    let PackRecovery {
+        path,
+        sequence: pack_sequence,
+        shard: expected_shard,
+        max_batch_bytes,
+        permit_tail_repair,
+    } = input;
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-    let file_len = file.metadata()?.len();
+    let mut scanner = observer
+        .map(|observer| {
+            observer.open_recovery(prefix::file_key(expected_shard, pack_sequence), &file)
+        })
+        .transpose()?;
+    let file_len = match &scanner {
+        Some(scanner) => scanner.source_bytes(),
+        None => file.metadata()?.len(),
+    };
+    if let Some(scanner) = &mut scanner {
+        scanner.admit_retained_capacity()?;
+        index.try_reserve(scanner.frame_limit()).map_err(|_| {
+            StorageError::LimitExceeded("native admitted topic index allocation failed".into())
+        })?;
+        by_batch.try_reserve(scanner.frame_limit()).map_err(|_| {
+            StorageError::LimitExceeded("native admitted batch index allocation failed".into())
+        })?;
+    }
     let mut offset = 0u64;
     while offset < file_len {
         let remaining = file_len - offset;
         if remaining < PREFIX_LEN as u64 {
             if permit_tail_repair {
+                if let Some(scanner) = &mut scanner {
+                    scanner.before_repair(offset)?;
+                }
                 file.set_len(offset)?;
                 file.sync_data()?;
                 break;
@@ -1730,9 +1915,11 @@ fn scan_pack(
                 "truncated prefix in sealed pack",
             ));
         }
-        file.seek(SeekFrom::Start(offset))?;
+        if scanner.is_none() {
+            file.seek(SeekFrom::Start(offset))?;
+        }
         let mut prefix = [0u8; PREFIX_LEN];
-        file.read_exact(&mut prefix)?;
+        crate::prefix::recovery_read(&mut file, &mut scanner, &mut prefix, offset)?;
         validate_prefix(path, offset, &prefix)?;
         let frame_len = u64::from_le_bytes(prefix[8..16].try_into().expect("frame length"));
         let max_frame_len = (HEADER_LEN as u64)
@@ -1751,6 +1938,9 @@ fn scan_pack(
             .is_none_or(|end| end > file_len)
         {
             if permit_tail_repair {
+                if let Some(scanner) = &mut scanner {
+                    scanner.before_repair(offset)?;
+                }
                 file.set_len(offset)?;
                 file.sync_data()?;
                 break;
@@ -1763,10 +1953,39 @@ fn scan_pack(
         }
         let frame_len_usize = usize::try_from(frame_len)
             .map_err(|_| StorageError::corrupt(path, offset, "frame length exceeds usize"))?;
-        let mut frame = vec![0u8; frame_len_usize];
+        let mut frame = crate::prefix::recovery_frame(&mut scanner, frame_len_usize)?;
         frame[..PREFIX_LEN].copy_from_slice(&prefix);
-        file.read_exact(&mut frame[PREFIX_LEN..])?;
+        crate::prefix::recovery_read(
+            &mut file,
+            &mut scanner,
+            &mut frame[PREFIX_LEN..],
+            offset.checked_add(PREFIX_LEN as u64).ok_or_else(|| {
+                StorageError::LimitExceeded("native recovery body offset overflow".into())
+            })?,
+        )?;
         let location = decode_extent(path, offset, &frame, expected_shard)?;
+        let mut spare = None;
+        if let Some(scanner) = &mut scanner {
+            scanner.admit_index()?;
+            let topic = TopicPartition::new(
+                location.reservation.topic_id,
+                location.reservation.partition_id,
+            );
+            match index.get_mut(&topic) {
+                Some(locations) => locations.try_reserve_exact(1).map_err(|_| {
+                    StorageError::LimitExceeded("native admitted location allocation failed".into())
+                })?,
+                None => {
+                    let mut locations = Vec::new();
+                    locations.try_reserve_exact(1).map_err(|_| {
+                        StorageError::LimitExceeded(
+                            "native admitted topic location allocation failed".into(),
+                        )
+                    })?;
+                    spare = Some(locations);
+                }
+            }
+        }
         index_recovered_extent(
             path,
             offset,
@@ -1774,9 +1993,12 @@ fn scan_pack(
             location,
             index,
             by_batch,
-            &mut None,
+            &mut spare,
         )?;
         offset += frame_len;
+    }
+    if let Some(scanner) = &mut scanner {
+        scanner.finish(&file)?;
     }
     Ok(())
 }

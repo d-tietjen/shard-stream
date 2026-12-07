@@ -1524,6 +1524,10 @@ impl Scope {
         checks: &dyn PinnedShardGcChecks,
         mut sources: Option<&mut TrackedGcSources<'_>>,
     ) -> Result<(), PinnedShardGcFailure> {
+        // This pinned producer does not retain the original generation observer.
+        if store.prefix_observer.is_some() {
+            return Err(PinnedShardGcFailure::Identity);
+        }
         if let Some(actual) = sources.as_deref_mut() {
             actual.validate_store(store, limits)?;
         }

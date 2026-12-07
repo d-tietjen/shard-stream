@@ -1,10 +1,18 @@
 # Changelog
 
-## 0.3.0 — Unreleased
+## 0.4.0 — Unreleased
 
-This candidate aligns all eleven public crates at `0.3.0`. It is not yet
-published; the release gates and manual publication in
-[`docs/RELEASING.md`](docs/RELEASING.md) remain required.
+### Embedded recovery
+
+- Add opt-in content-bound native generations for local RF1 storage with
+  validated reopen and bounded physical retention. Retained WAL and its
+  original sequence survive a completed retirement and reopen. The existing
+  extent and coordinator formats remain compatible. See
+  [Native generation](docs/NATIVE-GENERATION.md).
+
+## 0.3.0
+
+This release aligns all eleven public crates at `0.3.0`.
 
 ### Compatibility
 

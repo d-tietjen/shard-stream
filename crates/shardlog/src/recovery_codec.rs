@@ -227,3 +227,29 @@ pub fn inspect_recovery_journal(
         &frame[RECOVERY_JOURNAL_PREFIX_BYTES..checksum_at],
     )
 }
+
+/// Inspects only the fixed-width native truncate checkpoint event. The caller
+/// verifies the complete journal prefix separately. Other events can contain
+/// dynamic shard arrays and are left intact.
+pub fn inspect_recovery_checkpoint(
+    path: &Path,
+    offset: u64,
+    frame: &[u8],
+) -> StorageResult<Option<JournalEvent>> {
+    let prefix = frame
+        .get(..RECOVERY_JOURNAL_PREFIX_BYTES)
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| StorageError::corrupt(path, offset, "journal prefix is incomplete"))?;
+    if recovery_journal_frame_bytes(path, offset, prefix)? != frame.len() {
+        return Err(StorageError::corrupt(
+            path,
+            offset,
+            "journal frame length disagrees",
+        ));
+    }
+    if prefix[5] == crate::journal::TRUNCATE_CHECKPOINT_KIND {
+        inspect_recovery_journal(path, offset, frame).map(Some)
+    } else {
+        Ok(None)
+    }
+}

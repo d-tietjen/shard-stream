@@ -106,7 +106,8 @@ fn produce(config: EngineConfig, count: u128, body: &'static [u8]) -> StreamEngi
 #[cfg(unix)]
 fn native_limits() -> NativeRecoveryLimits {
     NativeRecoveryLimits {
-        max_files: 128,
+        // Four root probes at journal reopen and five at one shard reopen.
+        max_files: 128 + 9,
         max_entries: 1_000_000,
         max_read_bytes: 128 << 20,
         max_declared_bytes: 128 << 20,

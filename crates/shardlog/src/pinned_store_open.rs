@@ -862,6 +862,9 @@ impl Scope {
                 }
                 Some(Ok(entry)) => {
                     let bytes = entry.file_name().to_bytes();
+                    if bytes == b".native-generation-required-v1" {
+                        failure = Some(PinnedStoreOpenFailure::Identity);
+                    }
                     let inode = entry.ino();
                     let kind = entry.file_type();
                     let cookie = entry.next_entry_cookie();
@@ -2462,11 +2465,14 @@ impl Scope {
                     .ok_or(PinnedStoreOpenFailure::Invariant)?,
                 bytes: self.active_bytes,
                 opened_at,
+                prefix: None,
             },
             index: std::mem::replace(&mut self.index, index_empty),
             by_batch: std::mem::replace(&mut self.by_batch, batches_empty),
             pack_paths: std::mem::take(&mut self.pack_paths),
             read_buffer_pool: self.pool.take().ok_or(PinnedStoreOpenFailure::Invariant)?,
+            prefix_observer: None,
+            pending_prefixes: Vec::new(),
         });
         completed(PinnedStoreOpenPhase::Assembled);
         self.work.check(checks)

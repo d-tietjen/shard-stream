@@ -41,6 +41,11 @@ pub(crate) use bounded_origin_progress::{
 mod catalog;
 pub(crate) use catalog::apply_recovered_catalog_event;
 
+#[cfg(unix)]
+mod retention;
+#[cfg(unix)]
+pub(crate) use retention::{Checkpoint, CheckpointFacts, CheckpointFailure, bind_replayed};
+
 mod proposal;
 mod replica;
 pub(crate) use proposal::{
@@ -162,6 +167,10 @@ pub(crate) struct PartitionState {
     query_lineage: Arc<crate::query_lineage::Source>,
     sequencer: TopicSequencer,
     log_start: LogicalOffset,
+    #[cfg(unix)]
+    checkpoint: Option<Checkpoint>,
+    #[cfg(unix)]
+    replayed_checkpoint: Option<CheckpointFacts>,
     batches: DenseOrderedMap<BatchRuntime>,
     replication_policy: PartitionReplicationPolicy,
     next_contiguous_batch: u128,
@@ -184,6 +193,10 @@ impl PartitionState {
             query_lineage: Arc::new(crate::query_lineage::Source::default()),
             sequencer,
             log_start: LogicalOffset::new(0),
+            #[cfg(unix)]
+            checkpoint: None,
+            #[cfg(unix)]
+            replayed_checkpoint: None,
             batches: DenseOrderedMap::new(0),
             replication_policy,
             next_contiguous_batch: 0,
@@ -399,7 +412,20 @@ pub(crate) struct CompleteAppend {
     pub response: AppendResponse,
 }
 
+#[derive(Clone, Default)]
+struct ControlProfile {
+    #[cfg(unix)]
+    generation: Option<Arc<crate::generation::Generation>>,
+    #[cfg(all(test, unix))]
+    drop_checkpoint_reply: Arc<std::sync::atomic::AtomicBool>,
+}
+
 enum ControlCommand {
+    #[cfg(unix)]
+    Checkpoint {
+        facts: CheckpointFacts,
+        response: SyncSender<EngineResult<Checkpoint>>,
+    },
     Append {
         event: JournalEvent,
         response: SyncSender<Result<(), String>>,
@@ -412,6 +438,8 @@ enum ControlCommand {
 #[derive(Clone)]
 struct ControlJournalHandle {
     sender: SyncSender<ControlCommand>,
+    #[cfg(unix)]
+    profile: ControlProfile,
 }
 
 impl ControlJournalHandle {
@@ -421,6 +449,21 @@ impl ControlJournalHandle {
             .send(ControlCommand::Append { event, response })
             .map_err(|_| coordinator_stopped("control journal"))?;
         receive_control(receiver)
+    }
+
+    #[cfg(unix)]
+    fn checkpoint(&self, facts: CheckpointFacts) -> EngineResult<Checkpoint> {
+        let generation = self.profile.generation.as_ref().ok_or_else(|| {
+            EngineError::InvalidConfig("native checkpoint producer is not installed".into())
+        })?;
+        let (response, receiver) = sync_channel(1);
+        self.sender
+            .send(ControlCommand::Checkpoint { facts, response })
+            .map_err(|_| coordinator_stopped("control journal"))?;
+        receiver.recv().map_err(|_| {
+            generation.refuse_unknown_checkpoint();
+            coordinator_stopped("control journal checkpoint outcome is unknown")
+        })?
     }
 
     fn sync(&self) -> EngineResult<()> {
@@ -438,24 +481,37 @@ pub(crate) struct ControlJournal {
 }
 
 impl ControlJournal {
-    pub(crate) fn spawn(mut journal: CoordinatorJournal) -> EngineResult<Self> {
+    pub(crate) fn spawn(journal: CoordinatorJournal) -> EngineResult<Self> {
+        Self::spawn_profile(journal, ControlProfile::default())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn spawn_with_generation(
+        journal: CoordinatorJournal,
+        generation: Arc<crate::generation::Generation>,
+    ) -> EngineResult<Self> {
+        Self::spawn_profile(
+            journal,
+            ControlProfile {
+                generation: Some(generation),
+                #[cfg(test)]
+                drop_checkpoint_reply: Arc::default(),
+            },
+        )
+    }
+
+    fn spawn_profile(
+        mut journal: CoordinatorJournal,
+        profile: ControlProfile,
+    ) -> EngineResult<Self> {
         let (sender, receiver) = sync_channel(CONTROL_QUEUE_SLOTS);
+        #[cfg(unix)]
+        let handle_profile = profile.clone();
         let thread = thread::Builder::new()
             .name("shard-stream-coordinator-journal".into())
             .spawn(move || {
                 while let Ok(command) = receiver.recv() {
-                    match command {
-                        ControlCommand::Append { event, response } => {
-                            let result = journal
-                                .append(&event, true)
-                                .map_err(|error| error.to_string());
-                            let _ = response.send(result);
-                        }
-                        ControlCommand::Sync { response } => {
-                            let result = journal.sync().map_err(|error| error.to_string());
-                            let _ = response.send(result);
-                        }
-                    }
+                    execute_control(&mut journal, &profile, command);
                 }
             })
             .map_err(|error| {
@@ -464,7 +520,11 @@ impl ControlJournal {
                 ))
             })?;
         Ok(Self {
-            handle: Some(ControlJournalHandle { sender }),
+            handle: Some(ControlJournalHandle {
+                sender,
+                #[cfg(unix)]
+                profile: handle_profile,
+            }),
             thread: Some(thread),
         })
     }
@@ -482,18 +542,7 @@ impl ControlJournal {
             .name("shard-stream-coordinator-journal".into())
             .spawn(move || {
                 while let Ok(command) = receiver.recv() {
-                    match command {
-                        ControlCommand::Append { event, response } => {
-                            let result = journal
-                                .append(&event, true)
-                                .map_err(|error| error.to_string());
-                            let _ = response.send(result);
-                        }
-                        ControlCommand::Sync { response } => {
-                            let result = journal.sync().map_err(|error| error.to_string());
-                            let _ = response.send(result);
-                        }
-                    }
+                    execute_control(&mut journal, &ControlProfile::default(), command);
                 }
             })
             .map_err(|error| {
@@ -502,11 +551,27 @@ impl ControlJournal {
                 ))
             })?;
         let result = Self {
-            handle: Some(ControlJournalHandle { sender }),
+            handle: Some(ControlJournalHandle {
+                sender,
+                profile: ControlProfile::default(),
+            }),
             thread: Some(thread),
         };
         recovery_start_clock(expiry)?;
         Ok(result)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn drop_checkpoint_reply_for_test(&self) {
+        self.handle()
+            .profile
+            .drop_checkpoint_reply
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn unqualified_checkpoint_for_test(&self, event: JournalEvent) -> EngineResult<()> {
+        self.handle().append(event)
     }
 
     fn handle(&self) -> ControlJournalHandle {
@@ -518,6 +583,58 @@ impl ControlJournal {
 
     pub(crate) fn sync(&self) -> EngineResult<()> {
         self.handle().sync()
+    }
+}
+
+fn execute_control(
+    journal: &mut CoordinatorJournal,
+    _profile: &ControlProfile,
+    command: ControlCommand,
+) {
+    match command {
+        ControlCommand::Append { event, response } => {
+            let result = journal
+                .append(&event, true)
+                .map_err(|error| error.to_string());
+            let _ = response.send(result);
+        }
+        ControlCommand::Sync { response } => {
+            let result = journal.sync().map_err(|error| error.to_string());
+            let _ = response.send(result);
+        }
+        #[cfg(unix)]
+        ControlCommand::Checkpoint { facts, response } => {
+            let result = (|| {
+                let generation = _profile.generation.as_ref().ok_or_else(|| {
+                    EngineError::InvalidConfig("native checkpoint producer is not installed".into())
+                })?;
+                let prefix = journal.append_checkpoint_with_prefix(&facts.event())?;
+                let completion =
+                    Checkpoint::committed(facts, Arc::clone(generation), prefix, false);
+                if completion.is_err() {
+                    generation.refuse_unknown_checkpoint();
+                }
+                completion
+            })();
+            #[cfg(test)]
+            if _profile
+                .drop_checkpoint_reply
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                if let Some(generation) = &_profile.generation {
+                    generation.refuse_unknown_checkpoint();
+                }
+                drop(response);
+                return;
+            }
+            if response.send(result).is_err() {
+                // A lost reply cannot make an actually written checkpoint a
+                // no-effect result while coordinator state remains uncertain.
+                if let Some(generation) = &_profile.generation {
+                    generation.refuse_unknown_checkpoint();
+                }
+            }
+        }
     }
 }
 
@@ -682,6 +799,22 @@ enum CoordinatorCommand {
         log_start: LogicalOffset,
         response: SyncSender<EngineResult<PartitionWatermarks>>,
     },
+    #[cfg(unix)]
+    NativeCheckpoint {
+        topic_partition: TopicPartition,
+        log_start: LogicalOffset,
+        generation: Arc<crate::generation::Generation>,
+        max_partition_slots: Option<usize>,
+        response: SyncSender<Result<TruncateCompletion, CheckpointFailure>>,
+    },
+    #[cfg(unix)]
+    NativeRetainedCheckpoints {
+        remaining: Vec<Checkpoint>,
+        exclude: TopicPartition,
+        max_floors: usize,
+        max_scan_slots: usize,
+        response: SyncSender<EngineResult<Vec<Checkpoint>>>,
+    },
     TopicPartitions {
         topic_id: TopicId,
         response: SyncSender<Vec<LogicalPartitionId>>,
@@ -707,6 +840,8 @@ impl Drop for CoordinatorWorker {
 
 pub(crate) struct CoordinatorPool {
     workers: Vec<CoordinatorWorker>,
+    #[cfg(unix)]
+    generation: Option<Arc<crate::generation::Generation>>,
 }
 
 #[derive(Clone)]
@@ -839,7 +974,11 @@ impl CoordinatorPool {
                 thread: Some(thread),
             });
         }
-        Ok(Self { workers })
+        Ok(Self {
+            workers,
+            #[cfg(unix)]
+            generation: journal.handle().profile.generation.clone(),
+        })
     }
 
     // Already-created CoordinatorWorker values physically join on any late error.
@@ -880,7 +1019,10 @@ impl CoordinatorPool {
                 thread: Some(thread),
             });
         }
-        let result = Self { workers };
+        let result = Self {
+            workers,
+            generation: journal.handle().profile.generation.clone(),
+        };
         recovery_start_clock(expiry)?;
         Ok(result)
     }
@@ -1324,6 +1466,27 @@ impl CoordinatorPool {
         topic_partition: TopicPartition,
         log_start: LogicalOffset,
     ) -> EngineResult<PartitionWatermarks> {
+        #[cfg(unix)]
+        if let Some(generation) = &self.generation {
+            let completion = self
+                .native_checkpoint(Arc::clone(generation), topic_partition, log_start)
+                .map_err(CheckpointFailure::into_error)?;
+            if let Some(checkpoint) = &completion.checkpoint {
+                checkpoint.validate_owner(generation)?;
+                if checkpoint.facts().partition != topic_partition
+                    || checkpoint.facts().log_start != completion.watermarks.log_start
+                {
+                    return Err(EngineError::CorruptState(
+                        "native checkpoint completion scope differs".into(),
+                    ));
+                }
+            } else if completion.watermarks.log_start.get() > 0 {
+                return Err(EngineError::CorruptState(
+                    "native positive floor lacks checkpoint provenance".into(),
+                ));
+            }
+            return Ok(completion.watermarks);
+        }
         let (response, receiver) = sync_channel(1);
         self.send(
             topic_partition,
@@ -1334,6 +1497,83 @@ impl CoordinatorPool {
             },
         )?;
         receive(receiver)
+    }
+
+    /// Private canonical completion, deliberately not a public retention entry.
+    #[cfg(unix)]
+    pub(crate) fn native_checkpoint(
+        &self,
+        generation: Arc<crate::generation::Generation>,
+        topic_partition: TopicPartition,
+        log_start: LogicalOffset,
+    ) -> Result<TruncateCompletion, CheckpointFailure> {
+        self.native_checkpoint_with_limit(generation, topic_partition, log_start, None)
+    }
+
+    /// Applies the same canonical truncate decision within the supplied bound.
+    /// The actual partition state is checked after the shard workers are parked.
+    #[cfg(unix)]
+    pub(crate) fn native_checkpoint_with_limit(
+        &self,
+        generation: Arc<crate::generation::Generation>,
+        topic_partition: TopicPartition,
+        log_start: LogicalOffset,
+        max_partition_slots: Option<usize>,
+    ) -> Result<TruncateCompletion, CheckpointFailure> {
+        let (response, receiver) = sync_channel(1);
+        if let Err(cause) = self.send(
+            topic_partition,
+            CoordinatorCommand::NativeCheckpoint {
+                topic_partition,
+                log_start,
+                generation: Arc::clone(&generation),
+                max_partition_slots,
+                response,
+            },
+        ) {
+            return Err(CheckpointFailure::new(cause, false, generation));
+        }
+        receiver.recv().map_err(|_| {
+            generation.refuse_unknown_checkpoint();
+            CheckpointFailure::new(
+                coordinator_stopped("native checkpoint coordinator outcome is unknown"),
+                true,
+                generation,
+            )
+        })?
+    }
+
+    /// Returns a bounded set of real earlier checkpoints for mixed native packs.
+    /// Only the coordinator that originally owns each partition can supply one.
+    #[cfg(unix)]
+    pub(crate) fn native_retained_checkpoints(
+        &self,
+        exclude: TopicPartition,
+        max_floors: usize,
+        max_scan_slots: usize,
+    ) -> EngineResult<Vec<Checkpoint>> {
+        let mut checkpoints = Vec::new();
+        checkpoints.try_reserve_exact(max_floors).map_err(|_| {
+            EngineError::InvalidConfig("native retained checkpoint allocation failed".into())
+        })?;
+        for worker in &self.workers {
+            let (response, receiver) = sync_channel(1);
+            worker
+                .sender
+                .as_ref()
+                .ok_or_else(|| coordinator_stopped("partition coordinator"))?
+                .send(CoordinatorCommand::NativeRetainedCheckpoints {
+                    remaining: checkpoints,
+                    exclude,
+                    max_floors,
+                    max_scan_slots,
+                    response,
+                })
+                .map_err(|_| coordinator_stopped("partition coordinator"))?;
+            checkpoints = receive(receiver)?;
+        }
+        checkpoints.sort_unstable_by_key(|checkpoint| checkpoint.facts().partition);
+        Ok(checkpoints)
     }
 
     pub(crate) fn topic_partitions(&self, topic_id: TopicId) -> Vec<LogicalPartitionId> {
@@ -1714,6 +1954,76 @@ fn run_coordinator(
             } => {
                 let result = state_mut(&mut states, topic_partition)
                     .and_then(|state| truncate(state, &journal, topic_partition, log_start));
+                let _ = response.send(result);
+            }
+            #[cfg(unix)]
+            CoordinatorCommand::NativeCheckpoint {
+                topic_partition,
+                log_start,
+                generation,
+                max_partition_slots,
+                response,
+            } => {
+                let mut entered = false;
+                let result = (|| {
+                    if !journal
+                        .profile
+                        .generation
+                        .as_ref()
+                        .is_some_and(|actual| Arc::ptr_eq(actual, &generation))
+                    {
+                        return Err(EngineError::InvalidConfig(
+                            "checkpoint request belongs to another native owner".into(),
+                        ));
+                    }
+                    state_mut(&mut states, topic_partition).and_then(|state| {
+                        if max_partition_slots.is_some_and(|maximum| {
+                            state
+                                .batches
+                                .len()
+                                .checked_add(state.atomic_groups.capacity())
+                                .is_none_or(|slots| slots > maximum)
+                        }) {
+                            return Err(EngineError::InvalidConfig(
+                                "native retention partition work exceeds its admission".into(),
+                            ));
+                        }
+                        truncate_complete(state, &journal, topic_partition, log_start, &mut entered)
+                    })
+                })()
+                .map_err(|cause| CheckpointFailure::new(cause, entered, Arc::clone(&generation)));
+                if response.send(result).is_err() && entered {
+                    generation.refuse_unknown_checkpoint();
+                }
+            }
+            #[cfg(unix)]
+            CoordinatorCommand::NativeRetainedCheckpoints {
+                mut remaining,
+                exclude,
+                max_floors,
+                max_scan_slots,
+                response,
+            } => {
+                let result = (|| {
+                    if states.capacity() > max_scan_slots {
+                        return Err(EngineError::InvalidConfig(
+                            "native retention coordinator scan exceeds its admission".into(),
+                        ));
+                    }
+                    for checkpoint in states.iter().filter_map(|(partition, state)| {
+                        (*partition != exclude)
+                            .then_some(state.checkpoint.as_ref())
+                            .flatten()
+                    }) {
+                        if remaining.len() == max_floors {
+                            return Err(EngineError::InvalidConfig(
+                                "native retention checkpoint count exceeds its admission".into(),
+                            ));
+                        }
+                        remaining.push(checkpoint.retain());
+                    }
+                    Ok(remaining)
+                })();
                 let _ = response.send(result);
             }
             CoordinatorCommand::TopicPartitions { topic_id, response } => {
@@ -2367,12 +2677,31 @@ fn update_replication_policy(
     Ok(())
 }
 
+/// Canonical result includes private provenance only for an installed owner.
+#[derive(Debug)]
+pub(crate) struct TruncateCompletion {
+    pub(crate) watermarks: PartitionWatermarks,
+    #[cfg(unix)]
+    pub(crate) checkpoint: Option<Checkpoint>,
+}
+
 fn truncate(
     state: &mut PartitionState,
     journal: &ControlJournalHandle,
     topic_partition: TopicPartition,
     log_start: LogicalOffset,
 ) -> EngineResult<PartitionWatermarks> {
+    truncate_complete(state, journal, topic_partition, log_start, &mut false)
+        .map(|complete| complete.watermarks)
+}
+
+fn truncate_complete(
+    state: &mut PartitionState,
+    journal: &ControlJournalHandle,
+    topic_partition: TopicPartition,
+    log_start: LogicalOffset,
+    entered: &mut bool,
+) -> EngineResult<TruncateCompletion> {
     let watermarks = state.watermarks();
     if log_start < state.log_start {
         return Err(EngineError::InvalidConfig(format!(
@@ -2402,7 +2731,11 @@ fn truncate(
         ));
     }
     if log_start == state.log_start {
-        return Ok(watermarks);
+        return Ok(TruncateCompletion {
+            watermarks,
+            #[cfg(unix)]
+            checkpoint: state.checkpoint.as_ref().map(Checkpoint::retain),
+        });
     }
     let sequencer = state.sequencer.state();
     let (next_batch_id, next_offset, next_placement_sequence) =
@@ -2428,13 +2761,29 @@ fn truncate(
         ));
     }
     let activity = state.query_lineage.begin();
-    journal.append(JournalEvent::TruncateCheckpoint {
+    let event = JournalEvent::TruncateCheckpoint {
         topic_partition,
         log_start,
         next_batch_id,
         next_offset,
         next_placement_sequence,
-    })?;
+    };
+    *entered = true;
+    #[cfg(unix)]
+    let checkpoint = if journal.profile.generation.is_some() {
+        Some(journal.checkpoint(CheckpointFacts {
+            partition: topic_partition,
+            log_start,
+            next_batch_id,
+            next_offset,
+            next_placement_sequence,
+        })?)
+    } else {
+        journal.append(event)?;
+        None
+    };
+    #[cfg(not(unix))]
+    journal.append(event)?;
     state.log_start = log_start;
     state.batches.truncate_before(first_retained);
     state.atomic_groups.retain(|_, group| {
@@ -2445,7 +2794,15 @@ fn truncate(
     });
     state.reset_cached_watermarks_after_truncate();
     activity.settle();
-    Ok(state.watermarks())
+    #[cfg(unix)]
+    {
+        state.checkpoint = checkpoint;
+    }
+    Ok(TruncateCompletion {
+        watermarks: state.watermarks(),
+        #[cfg(unix)]
+        checkpoint: state.checkpoint.as_ref().map(Checkpoint::retain),
+    })
 }
 
 fn check_producer(
@@ -2678,6 +3035,8 @@ pub(crate) fn retention_hints_until(
 struct RecoveredTruncation {
     log_start: LogicalOffset,
     sequencer_floor: Option<(u128, u64, u64)>,
+    #[cfg(unix)]
+    checkpoint: Option<CheckpointFacts>,
 }
 
 fn record_recovered_group_outcome(
@@ -2912,6 +3271,8 @@ fn recover_partition_states_inner(
                     RecoveredTruncation {
                         log_start: *log_start,
                         sequencer_floor: None,
+                        #[cfg(unix)]
+                        checkpoint: None,
                     },
                 );
             }
@@ -2950,6 +3311,14 @@ fn recover_partition_states_inner(
                             next_offset.get(),
                             next_placement_sequence.get(),
                         )),
+                        #[cfg(unix)]
+                        checkpoint: Some(CheckpointFacts {
+                            partition: *topic_partition,
+                            log_start: *log_start,
+                            next_batch_id: *next_batch_id,
+                            next_offset: *next_offset,
+                            next_placement_sequence: *next_placement_sequence,
+                        }),
                     },
                 );
             }
@@ -3014,6 +3383,8 @@ fn recover_partition_states_inner(
             .unwrap_or(RecoveredTruncation {
                 log_start: LogicalOffset::new(0),
                 sequencer_floor: None,
+                #[cfg(unix)]
+                checkpoint: None,
             });
         let recovered_log_start = truncation.log_start;
         let (mut next_batch_id, mut next_offset, mut next_placement_sequence) =
@@ -3038,6 +3409,10 @@ fn recover_partition_states_inner(
             )?,
             replication_policy,
         );
+        #[cfg(unix)]
+        {
+            state.replayed_checkpoint = truncation.checkpoint;
+        }
         if truncation.sequencer_floor.is_some() {
             state.batches = DenseOrderedMap::new(next_batch_id);
             state.log_start = recovered_log_start;

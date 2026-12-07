@@ -4,10 +4,10 @@ The public workspace publishes one lockstep version across eleven crates.
 `shard-stream-storage` is a source-compatibility facade and
 `shard-stream-bench` is an internal harness; neither is published.
 
-The next candidate is `0.3.0`; its changes and compatibility boundary are in
+The next candidate is `0.4.0`; its changes and compatibility boundary are in
 [`CHANGELOG.md`](../CHANGELOG.md). Preparing that version does not publish or
 reserve it. Recheck the complete registry version lists and release tags before
-publishing. The published `0.2.0` packages and `v0.2.0` tag must not be replaced.
+publishing. Published packages and their release tags remain immutable.
 
 ## Public release gate
 
@@ -58,9 +58,9 @@ server feature but remains an optional dependency for embedders.
 
 After the final upload, verify docs.rs and install the exact server version in
 a clean directory. Record the approved publication commit with a fresh
-annotated `vMAJOR.MINOR.PATCH` tag matching the workspace version (`v0.3.0` for
+annotated `vMAJOR.MINOR.PATCH` tag matching the workspace version (`v0.4.0` for
 this candidate). Confirm the tag resolves to the same commit used for every
-package. Keep the existing `v0.1.0` and `v0.2.0` tags immutable. Publishing and
+package. Keep the existing `v0.1.0`, `v0.2.0`, and `v0.3.0` tags immutable. Publishing and
 tagging are deliberately manual external actions requiring release approval.
 
 ## Private update

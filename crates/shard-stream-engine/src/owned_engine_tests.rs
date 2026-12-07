@@ -98,6 +98,70 @@ fn engine_census(
     });
     NativeRecoveryCensus::read_for_engine(cfg, owner, tier, caps, expiry)
 }
+
+#[test]
+fn owned_journal_reopen_charges_multi_shard_namespace_probes() {
+    let temp = Temporary::new();
+    let mut cfg = config(&temp.0);
+    cfg.shard_count = 3;
+    let engine = StreamEngine::open(cfg.clone()).expect("original ordinary engine");
+    engine
+        .create_topic(TopicConfig {
+            topic_id: TopicId::new(11),
+            partitions: 1,
+            shards: None,
+        })
+        .expect("actual coordinator configuration");
+    let mut request = object_append(5, b"exact retained native payload");
+    request.durability = Durability::Leader;
+    engine.append(request).expect("source append");
+    drop(engine);
+    assert_eq!(
+        fs::read_dir(temp.0.join("shards"))
+            .expect("actual shard root")
+            .count(),
+        3
+    );
+    let reopen = |caps| {
+        let owner = DirectoryOwnership::acquire(&temp.0).expect("same original root ownership");
+        let census = NativeRecoveryCensus::read_for_engine(
+            cfg.clone(),
+            owner,
+            None,
+            caps,
+            Instant::now() + Duration::from_secs(30),
+        )
+        .map_err(|error| error.to_string())?;
+        let storage = census
+            .restore_storage()
+            .map_err(|error| error.to_string())?;
+        StreamEngine::open_recovered_storage(storage, None, None, None, None)
+            .map_err(|error| error.to_string())
+    };
+    let first = reopen(ample()).expect("complete real legacy reopen");
+    let files = first.usage().files;
+    drop(first);
+    let exact = NativeRecoveryLimits {
+        max_files: files,
+        ..ample()
+    };
+    let reopened = reopen(exact).expect("same original namespace at its exact file allowance");
+    assert_eq!(reopened.usage().files, files);
+    let rows = reopened
+        .engine()
+        .fetch(fetch())
+        .expect("native read after exact reopen");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].payload.as_ref(), b"exact retained native payload");
+    drop(reopened);
+    let too_small = NativeRecoveryLimits {
+        max_files: files - 1,
+        ..exact
+    };
+    let result = reopen(too_small);
+    assert!(matches!(result, Err(error) if error.contains("allowance")));
+}
+
 fn remove_copy_temporary(root: &Path) {
     for entry in fs::read_dir(root.join("shards/shard-0")).expect("real native directory") {
         let p = entry.expect("entry").path();

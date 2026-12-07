@@ -87,6 +87,10 @@ impl Fixture {
                 LaneStores {
                     primary: PrimaryStore::Ordinary(primary),
                     tier: None,
+                    #[cfg(unix)]
+                    generation: None,
+                    #[cfg(all(test, unix))]
+                    test_control: None,
                 },
                 receiver,
                 Duration::ZERO,
