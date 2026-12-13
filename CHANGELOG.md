@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.2 — Unreleased
+## 0.4.2
 
 This release brings the 0.4.0 and 0.4.1 changes to all eleven published
 crates together. The storage facade and benchmark harness remain unpublished.
