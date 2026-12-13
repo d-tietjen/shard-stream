@@ -46,6 +46,8 @@ reject_match() {
   shift 2
   if search_files "$pattern" "$@"; then
     fail "$description"
+  elif [[ $? -ne 1 ]]; then
+    fail "could not complete the public source scan"
   fi
 }
 
@@ -71,14 +73,14 @@ do
 done
 
 reject_match \
-  "Blossom must not be referenced by public source or dependency metadata" \
+  "private backends must not be referenced by public source or dependency metadata" \
   '(^|[^[:alnum:]_])([Bb][Ll][Oo][Ss][Ss][Oo][Mm])([^[:alnum:]_]|$)' \
-  Cargo.toml Cargo.lock crates proto scripts .github
+  Cargo.toml Cargo.lock crates docs scripts .github
 
 reject_match \
   "private crate imports or dependencies must not enter the public workspace" \
   '(shard_stream_private|shard-stream-private\s*=)' \
-  Cargo.toml Cargo.lock crates proto scripts .github
+  Cargo.toml Cargo.lock crates docs scripts .github
 
 reject_match \
   "private implementation packages must not enter public dependency metadata" \

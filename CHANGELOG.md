@@ -1,14 +1,21 @@
 # Changelog
 
-## 0.4.1 — Unreleased
+## 0.4.2 — Unreleased
+
+This release brings the 0.4.0 and 0.4.1 changes to all eleven published
+crates together. The storage facade and benchmark harness remain unpublished.
+
+### Dependencies
+
+- Refresh the workspace lock to use `serde`, `serde_core` and `serde_derive`
+  1.0.230 after 1.0.229 was yanked. This update preserves the existing
+  storage formats and server feature defaults.
 
 ### Retention
 
 - Release sealed RF1 packs shared by multiple partitions once each durable
   checkpoint covers its records. Each pack waits on one partition at a time.
   Reopen restores ownership from the existing indexes without a migration.
-
-## 0.4.0 — Unreleased
 
 ### Embedded recovery
 

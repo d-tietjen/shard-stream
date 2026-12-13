@@ -106,7 +106,7 @@ pub use recovery_archived::{
 /// Actual cumulative native fetch debit facts, without resource/serving admission.
 pub use shardlog::StorageFetchUsage as NativeFetchUsage;
 
-// Exact native policies used by an owning, data-only Blossom backend bridge.
+// Native policies for adapters that own the underlying log.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use shardlog::{
     AcquiredShardRecoveryGuard, PinnedShardAppendBudget, PinnedShardAppendCost,
