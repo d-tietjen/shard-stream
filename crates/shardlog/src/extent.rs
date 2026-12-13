@@ -27,6 +27,9 @@ use crate::{StorageError, StorageResult};
 #[path = "extent_prefix.rs"]
 mod prefix;
 
+#[path = "extent_retention.rs"]
+mod retention;
+
 #[path = "extent_durability.rs"]
 mod durability;
 #[cfg(test)]
@@ -389,6 +392,7 @@ pub struct ShardStore {
     index: HashMap<TopicPartition, Vec<ExtentLocation>>,
     by_batch: HashMap<(TopicPartition, BatchId), ExtentLocation>,
     pack_paths: BTreeMap<u64, PathBuf>,
+    owners: Option<Box<retention::Owners>>,
     read_buffer_pool: ReadBufferPool,
     prefix_observer: Option<Arc<dyn NativePrefixObserver>>,
     pending_prefixes: Vec<Box<dyn NativePrefixTicket>>,
@@ -572,6 +576,7 @@ impl ShardStore {
             index,
             by_batch,
             pack_paths,
+            owners: None,
             read_buffer_pool: ReadBufferPool::new(),
             prefix_observer,
             pending_prefixes: Vec::new(),
@@ -743,6 +748,7 @@ impl ShardStore {
             index,
             by_batch,
             pack_paths,
+            owners: None,
             read_buffer_pool: ReadBufferPool::new(),
             prefix_observer: None,
             pending_prefixes: Vec::new(),
@@ -905,10 +911,6 @@ impl ShardStore {
         sync: bool,
     ) -> StorageResult<()> {
         let mut prefix_write = self.reserve_prefix_encoded(encoded.frame_len)?;
-        let key = (
-            TopicPartition::new(reservation.topic_id, reservation.partition_id),
-            reservation.batch_id,
-        );
         if self.active.bytes > 0
             && self
                 .active
@@ -955,19 +957,7 @@ impl ShardStore {
             payload_offset: frame_offset + HEADER_LEN as u64,
             payload_len: payload.len(),
         };
-        let locations = self.index.entry(key.0).or_default();
-        if locations
-            .last()
-            .is_none_or(|last| last.reservation.first_offset < reservation.first_offset)
-        {
-            locations.push(location.clone());
-        } else {
-            let insertion = locations.partition_point(|existing| {
-                existing.reservation.first_offset < reservation.first_offset
-            });
-            locations.insert(insertion, location.clone());
-        }
-        self.by_batch.insert(key, location);
+        self.install_location(location);
         Ok(())
     }
 
@@ -1029,6 +1019,9 @@ impl ShardStore {
             ),
             location.reservation.batch_id,
         );
+        if let Some(owners) = &mut self.owners {
+            owners.record(key.0, &location.reservation);
+        }
         let locations = self.index.entry(key.0).or_default();
         if locations
             .last()
@@ -1227,6 +1220,9 @@ impl ShardStore {
         log_starts: &HashMap<TopicPartition, LogicalOffset>,
     ) -> StorageResult<GarbageCollectionStats> {
         self.refuse_prefix_retirement()?;
+        // Standalone snapshot cleanup can change indexes outside the
+        // checkpoint owner. A subsequent release must rebind live packs.
+        self.owners = None;
         let removable = self
             .pack_paths
             .range(..self.active.sequence)
@@ -1283,6 +1279,9 @@ impl ShardStore {
         expiry: Instant,
     ) -> StorageResult<GarbageCollectionStats> {
         self.refuse_prefix_retirement()?;
+        // Standalone snapshot cleanup can change indexes outside the
+        // checkpoint owner. A subsequent release must rebind live packs.
+        self.owners = None;
         recovery_gc_clock(expiry)?;
         let mut removable = Vec::new();
         for (&sequence, path) in self.pack_paths.range(..self.active.sequence) {
@@ -1391,6 +1390,9 @@ impl ShardStore {
                 )
             })
             .transpose()?;
+        if let Some(owners) = &mut self.owners {
+            owners.rotate(sequence);
+        }
         self.active = ActivePack {
             sequence,
             file,
@@ -2662,6 +2664,140 @@ mod tests {
             store.read_fetch_plan(&planned[..1]),
             Err(StorageError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn mixed_pack_ownership_follows_only_advanced_partitions() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = TempDir::new("mixed-gc-rotation");
+        let mut store = ShardStore::open(config(&temp.0, 512)).expect("open");
+        let a = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
+        let b = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(1));
+        let other = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(2));
+        for cycle in 0..4 {
+            let end = (cycle + 1) * 16_u64;
+            for n in cycle * 16..end {
+                for partition in [a, b] {
+                    let mut item = reservation(n.into(), 2 * n, 3);
+                    item.partition_id = partition.partition_id;
+                    store.append(item, None, b"sample", false).expect("append");
+                }
+            }
+            store.seal_active().expect("seal");
+            let packs = store.sealed_packs().expect("sealed packs");
+            let allocated: u64 = packs
+                .iter()
+                .map(|p| p.path.metadata().expect("pack metadata").blocks() * 512)
+                .sum();
+            assert_eq!(packs.len(), 16);
+            let pinned = store
+                .release_before(a, LogicalOffset::new(end * 2))
+                .expect("lagging");
+            assert_eq!(pinned.packs_removed, 0);
+            let counts = store.owners.as_ref().expect("owners").test_counts();
+            assert_eq!(counts.0, 16);
+            store
+                .release_before(other, LogicalOffset::new(end * 2))
+                .expect("unrelated");
+            assert_eq!(store.owners.as_ref().expect("owners").test_counts(), counts);
+            let reclaimed = store
+                .release_before(b, LogicalOffset::new(end * 2))
+                .expect("reclaim");
+            let after = store.owners.as_ref().expect("owners").test_counts();
+            assert_eq!(after.0, 0);
+            assert_eq!(after.1 - counts.1, 16);
+            assert_eq!(reclaimed.packs_removed, 16);
+            assert_eq!(reclaimed.extents_removed, 32);
+            assert_eq!(
+                reclaimed.bytes_removed,
+                packs.iter().map(|p| p.bytes).sum::<u64>()
+            );
+            assert!(packs.iter().all(|pack| !pack.path.exists()));
+            assert!(store.by_batch.is_empty() && store.index.is_empty());
+            assert_eq!(store.pack_paths.len(), 1);
+            eprintln!(
+                "cycle={cycle} allocated_pack_bytes={allocated} reclaimed={reclaimed:?} pending_and_visits_and_span_bytes={counts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_pack_release_keeps_unknown_and_pinned_extents_and_recovers_partial_cleanup() {
+        let temp = TempDir::new("mixed-gc");
+        let cfg = config(&temp.0, 512);
+        let mut store = ShardStore::open(cfg.clone()).expect("open");
+        let a = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
+        let b = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(1));
+        for n in 0..4_u64 {
+            for partition in [a, b] {
+                let mut item = reservation(n.into(), 2 * n, 3);
+                item.partition_id = partition.partition_id;
+                store.append(item, None, b"sample", true).expect("append");
+            }
+        }
+        assert_eq!(store.pack_paths.len(), 4);
+        let empty = GarbageCollectionStats::default();
+        assert_eq!(
+            store
+                .release_before(a, LogicalOffset::new(8))
+                .expect("unknown b"),
+            empty
+        );
+        assert_eq!(
+            store
+                .release_before(b, LogicalOffset::new(1))
+                .expect("b still pinned"),
+            empty
+        );
+        assert_eq!(store.catalog().len(), 8);
+
+        // Make only the second rename fail. The first pack must disappear
+        // from both indexes even though the sweep returns an I/O error.
+        let second = pack_path(&temp.0, 1);
+        let pending = pending_pack_deletion_path(&second);
+        fs::create_dir(&pending).expect("interrupt second rename");
+        assert!(matches!(
+            store.release_before(b, LogicalOffset::new(8)),
+            Err(StorageError::Io(_))
+        ));
+        assert!(!pack_path(&temp.0, 0).exists());
+        assert_eq!(store.catalog().len(), 6);
+        for partition in [a, b] {
+            let rows = store
+                .fetch(partition, LogicalOffset::new(0), 1024)
+                .expect("fetch");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].reservation.first_offset, LogicalOffset::new(2));
+        }
+        drop(store);
+        fs::remove_dir(&pending).expect("clear interrupt");
+        fs::rename(second, &pending).expect("simulate interruption after rename");
+        let mut reopened = ShardStore::open(cfg).expect("finish pending removal");
+        assert!(!pending.exists());
+        let last_sealed = pack_path(&temp.0, 2);
+        let bytes = last_sealed.metadata().expect("sealed pack").len();
+        assert_eq!(
+            reopened
+                .release_before(b, LogicalOffset::new(8))
+                .expect("replay b"),
+            empty
+        );
+        let stats = reopened
+            .release_before(a, LogicalOffset::new(8))
+            .expect("resume");
+        assert_eq!(stats.packs_removed, 1);
+        assert_eq!(stats.extents_removed, 2);
+        assert_eq!(stats.bytes_removed, bytes);
+        assert!(!last_sealed.exists());
+        assert_eq!(reopened.catalog().len(), 2);
+        assert!(reopened.active_path().exists());
+        assert_eq!(
+            reopened
+                .release_before(b, LogicalOffset::new(8))
+                .expect("retry"),
+            empty
+        );
     }
 
     #[test]

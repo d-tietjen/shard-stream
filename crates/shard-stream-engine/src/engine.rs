@@ -709,7 +709,7 @@ impl StreamEngine {
         if collect_recovered {
             for (topic_partition, log_start) in retained_log_starts {
                 if log_start.get() > 0 {
-                    engine.collect_garbage(topic_partition, log_start)?;
+                    engine.release_before(topic_partition, log_start)?;
                 }
             }
         }
@@ -2030,7 +2030,7 @@ impl StreamEngine {
         }
         self.validate_retention_policy(topic_partition, log_start)?;
         let updated = self.coordinators.truncate(topic_partition, log_start)?;
-        self.collect_garbage(topic_partition, log_start)?;
+        self.release_before(topic_partition, updated.log_start)?;
         Ok(updated)
     }
 
@@ -2131,7 +2131,7 @@ impl StreamEngine {
             .ok_or(EngineError::UnknownShard(shard_id))
     }
 
-    fn collect_garbage(
+    fn release_before(
         &self,
         topic_partition: TopicPartition,
         mut log_start: LogicalOffset,
@@ -2140,7 +2140,7 @@ impl StreamEngine {
             log_start = log_start.min(durable_sink.checkpoint(topic_partition)?.next_offset);
         }
         for shard in &self.shards {
-            shard.garbage_collect(topic_partition, log_start)?;
+            shard.release_before(topic_partition, log_start)?;
         }
         Ok(())
     }
@@ -6514,6 +6514,66 @@ mod tests {
             follower.fetch(fetch_request(0)).expect("visible")[0].payload,
             Bytes::from_static(b"unresolved-tail")
         );
+    }
+
+    #[test]
+    fn mixed_partition_packs_follow_durable_floors_across_restart() {
+        let temp = TempDir::new("mixed-retention");
+        let mut cfg = config(&temp.0);
+        cfg.shard_count = 1;
+        cfg.target_pack_bytes = 512; // Two small extents, never three.
+        cfg.max_pack_age = std::time::Duration::from_secs(600);
+        let a = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
+        let b = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(1));
+        let dir = temp.0.join("shards/shard-0");
+        let pack = |n: u64| dir.join(format!("pack-{n:020}.sse"));
+        let mut engine = StreamEngine::open(cfg.clone()).expect("open");
+        engine
+            .create_topic(TopicConfig {
+                topic_id: TopicId::new(1),
+                partitions: 2,
+                shards: None,
+            })
+            .expect("create");
+        let append_pair = |engine: &StreamEngine, n: u8| {
+            for p in 0..2_u8 {
+                let mut request =
+                    append_request(2 * u128::from(n) + u128::from(p) + 1, &[n, p], None);
+                request.partition_id = LogicalPartitionId::new(p.into());
+                engine.append(request).expect("append");
+            }
+        };
+        append_pair(&engine, 0);
+        for n in 1..=16_u8 {
+            append_pair(&engine, n);
+            let floor = LogicalOffset::new(u64::from(n));
+            let sealed = pack(u64::from(n - 1));
+            assert!(sealed.exists() && pack(u64::from(n)).exists());
+            engine.truncate_partition(a, floor).expect("advance a");
+            assert!(sealed.exists(), "b still needs the pack");
+            if n == 1 || n == 8 {
+                drop(engine);
+                engine = StreamEngine::open(cfg.clone()).expect("replay first checkpoint");
+            }
+            let mut request = fetch_request(u64::from(n - 1));
+            request.partition_id = LogicalPartitionId::new(1);
+            let retained = engine.fetch(request).expect("read lagging partition");
+            assert_eq!(retained.len(), 2);
+            assert_eq!(retained[0].payload.as_ref(), &[n - 1, 1]);
+            assert_eq!(retained[1].payload.as_ref(), &[n, 1]);
+            engine.truncate_partition(b, floor).expect("advance b");
+            assert!(!sealed.exists(), "both partitions have durable checkpoints");
+            assert!(pack(u64::from(n)).exists(), "active pack must stay");
+        }
+        drop(engine);
+        let engine = StreamEngine::open(cfg).expect("reopen reclaimed packs");
+        for p in 0..2_u8 {
+            let mut request = fetch_request(16);
+            request.partition_id = LogicalPartitionId::new(p.into());
+            let rows = engine.fetch(request).expect("retained suffix");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].payload.as_ref(), &[16, p]);
+        }
     }
 
     #[test]

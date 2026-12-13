@@ -2470,6 +2470,7 @@ impl Scope {
             index: std::mem::replace(&mut self.index, index_empty),
             by_batch: std::mem::replace(&mut self.by_batch, batches_empty),
             pack_paths: std::mem::take(&mut self.pack_paths),
+            owners: None,
             read_buffer_pool: self.pool.take().ok_or(PinnedStoreOpenFailure::Invariant)?,
             prefix_observer: None,
             pending_prefixes: Vec::new(),

@@ -253,7 +253,7 @@ enum ShardCommand {
         #[cfg(unix)]
         checkpoint: Option<(TopicPartition, crate::coordinator::Checkpoint)>,
     },
-    GarbageCollect {
+    ReleaseBefore {
         topic_partition: TopicPartition,
         log_start: LogicalOffset,
         response: SyncSender<StorageResult<()>>,
@@ -721,14 +721,14 @@ impl ShardHandle {
         Ok(())
     }
 
-    pub(crate) fn garbage_collect(
+    pub(crate) fn release_before(
         &self,
         topic_partition: TopicPartition,
         log_start: LogicalOffset,
     ) -> EngineResult<()> {
         let (response, receiver) = sync_channel(1);
         self.try_send(
-            ShardCommand::GarbageCollect {
+            ShardCommand::ReleaseBefore {
                 topic_partition,
                 log_start,
                 response,
@@ -1038,12 +1038,12 @@ fn run_worker(
                 let result = stores.sync(&sync_sender);
                 let _ = response.send(result);
             }
-            ShardCommand::GarbageCollect {
+            ShardCommand::ReleaseBefore {
                 topic_partition,
                 log_start,
                 response,
             } => {
-                let _ = response.send(stores.garbage_collect(topic_partition, log_start));
+                let _ = response.send(stores.release_before(topic_partition, log_start));
             }
             #[cfg(unix)]
             ShardCommand::GarbageCollectUntil {
@@ -1336,8 +1336,8 @@ impl LaneStores {
         Ok(joined)
     }
 
-    fn garbage_collect(&mut self, tp: TopicPartition, start: LogicalOffset) -> StorageResult<()> {
-        self.borrowed()?.garbage_collect(tp, start)
+    fn release_before(&mut self, tp: TopicPartition, start: LogicalOffset) -> StorageResult<()> {
+        self.borrowed()?.release_before(tp, start)
     }
 }
 
@@ -1525,13 +1525,12 @@ impl BorrowedLaneStores<'_> {
         Ok(())
     }
 
-    fn garbage_collect(
+    fn release_before(
         &mut self,
         topic_partition: TopicPartition,
         log_start: LogicalOffset,
     ) -> StorageResult<()> {
-        let log_starts = HashMap::from([(topic_partition, log_start)]);
-        self.primary.garbage_collect(&log_starts)?;
+        self.primary.release_before(topic_partition, log_start)?;
         Ok(())
     }
 }

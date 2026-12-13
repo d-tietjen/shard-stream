@@ -1229,7 +1229,7 @@ fn actual_recovered_worker_checks_original_gc_expiry_after_real_queue_residence(
     );
     assert!(!pack.path.with_extension("sse.gc-pending").exists());
     handle
-        .garbage_collect(
+        .release_before(
             TopicPartition::new(TopicId::new(11), LogicalPartitionId::new(0)),
             LogicalOffset::new(2),
         )
