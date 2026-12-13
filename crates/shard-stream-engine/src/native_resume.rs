@@ -1986,7 +1986,7 @@ impl SinkReplay for OrdinarySink<'_> {
         if self.engine.native_generation.is_some() {
             return Ok(());
         }
-        self.engine.collect_garbage(partition, start)
+        self.engine.release_before(partition, start)
     }
     fn pending_atomic_groups(&mut self) -> EngineResult<Vec<DurableAtomicGroup>> {
         self.dispatcher.pending_atomic_groups()

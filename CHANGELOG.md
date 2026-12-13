@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 — Unreleased
+
+### Retention
+
+- Release sealed RF1 packs shared by multiple partitions once each durable
+  checkpoint covers its records. Each pack waits on one partition at a time.
+  Reopen restores ownership from the existing indexes without a migration.
+
 ## 0.4.0 — Unreleased
 
 ### Embedded recovery

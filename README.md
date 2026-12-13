@@ -43,6 +43,13 @@ both `1`, and the mode is represented as single-writer
 containing RF>1 policy, transitioned generations, active-active state, or
 private HA metadata fails startup with `SHARD_STREAM_PRIVATE_REQUIRED`.
 
+Ordinary RF1 retention reclaims a sealed local pack only after every
+partition represented in it has a durable checkpoint beyond its last
+record. A lagging partition keeps the whole pack readable. Each shard transfers
+the pack to its next outstanding partition as checkpoints advance. Reopen
+reconstructs these owners from the existing index and journal. The active pack
+stays in place until rotation. Object-tier retention has a separate lifecycle.
+
 ## Build and test
 
 ```shell
