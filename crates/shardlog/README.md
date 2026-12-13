@@ -175,9 +175,9 @@ real namespace/identity changes, actual partial reads and EOF, original-E and
 unwind boundaries, immutable low-entry policies, cumulative remaining budgets
 and real lease drop order. These groups remain uncompiled and unexecuted at
 this source checkpoint. Existing native open and canonical-constructor groups
-remain preserved. Core owning-log adoption, bounded writes/seal/compaction,
-Blossom recovery, C1/census integration, configured 64/256 MiB positives and full
-host/currentness/serving qualification remain separate required gates.
+remain preserved. Adopting the owning log in Core, bounding writes, sealing
+and compaction, and verifying host recovery and serving at 64 MiB and 256 MiB
+require separate integration tests.
 
 Future write integration must retain real append reports and explicitly extend
 this tracked identity set. Retired active file descriptors in those reports

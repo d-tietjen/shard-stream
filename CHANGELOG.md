@@ -1,14 +1,22 @@
 # Changelog
 
-## 0.4.1 — Unreleased
+## 0.4.2
+
+This release brings the 0.4.0 and 0.4.1 changes to all eleven published
+crates together. The storage facade and benchmark harness remain unpublished.
+
+### Dependencies
+
+- Refresh the workspace lock to use `serde`, `serde_core` and `serde_derive`
+  1.0.230 and `pin-project-lite` 0.2.19 after the previous versions were yanked.
+- Update the locked `serde_json` to 1.0.157 for fixes to JSON deserialization.
+  Storage formats and server feature defaults are unchanged.
 
 ### Retention
 
 - Release sealed RF1 packs shared by multiple partitions once each durable
   checkpoint covers its records. Each pack waits on one partition at a time.
   Reopen restores ownership from the existing indexes without a migration.
-
-## 0.4.0 — Unreleased
 
 ### Embedded recovery
 

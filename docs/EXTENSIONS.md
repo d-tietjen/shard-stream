@@ -1087,7 +1087,6 @@ native and validation panic payloads stay privately owned by their real frames.
 Public Core views expose canonical scalars, actual sequence/result facts and
 safe validation observations. They expose no native owning log/error, file,
 descriptor, arbitrary panic payload, budget, owner factory or serving witness.
-This is conversion only: strict Core log reads/writes/sealing/compaction,
-Blossom recovery, actual C1/host startup and unchanged 64 MiB/256 MiB aggregate
-qualification require their remaining genuine integration and validation gates.
-The source regression bodies are uncompiled and unexecuted in this draft.
+These checks cover conversion. Core log reads, writes, sealing, compaction,
+recovery and host startup require separate integration tests with the same
+64 MiB and 256 MiB aggregate limits.
