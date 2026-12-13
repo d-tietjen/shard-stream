@@ -8,8 +8,9 @@ crates together. The storage facade and benchmark harness remain unpublished.
 ### Dependencies
 
 - Refresh the workspace lock to use `serde`, `serde_core` and `serde_derive`
-  1.0.230 after 1.0.229 was yanked. This update preserves the existing
-  storage formats and server feature defaults.
+  1.0.230 and `pin-project-lite` 0.2.19 after the previous versions were yanked.
+- Update the locked `serde_json` to 1.0.157 for fixes to JSON deserialization.
+  Storage formats and server feature defaults are unchanged.
 
 ### Retention
 
