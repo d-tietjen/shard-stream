@@ -302,6 +302,161 @@ impl Drop for Release {
     }
 }
 
+fn local_with_prefix(directory: &Directory) -> (StreamEngine, LogicalOffset) {
+    let tp = partition(0);
+    let engine = StreamEngine::open(config(&directory.0)).expect("local engine");
+    engine
+        .create_topic(TopicConfig {
+            topic_id: tp.topic_id,
+            partitions: 1,
+            shards: None,
+        })
+        .expect("topic");
+    let mut prefix = request(1, 0);
+    prefix.record_count = 2;
+    let floor = engine
+        .append(prefix)
+        .expect("stable prefix")
+        .visible_through;
+    (engine, floor)
+}
+
+#[test]
+fn retention_at_an_in_flight_append_retries_without_changing_the_checkpoint() {
+    let directory = Directory::new();
+    let tp = partition(0);
+    let (engine, floor) = local_with_prefix(&directory);
+    let fetch = |start_offset| FetchRequest {
+        request_id: 3,
+        topic_id: tp.topic_id,
+        partition_id: tp.partition_id,
+        start_offset,
+        max_bytes: 1024,
+        mode: FetchMode::Ordered,
+    };
+    let original = engine.fetch(fetch(LogicalOffset::new(0))).expect("prefix");
+    let control = Arc::new(Control::new(false, false));
+    engine.shards[0].install_retention_control_for_test(Arc::clone(&control));
+    let tail = std::thread::scope(|scope| {
+        let _release = Release(Arc::clone(&control));
+        let append = scope.spawn(|| engine.append(request(2, 0)));
+        control.wait(false);
+        let before = engine.watermarks(tp).expect("pending append");
+        assert_eq!(before.last_stable_offset, floor);
+        assert_eq!(before.allocated_end, LogicalOffset::new(3));
+        let stored = files(&directory.0);
+        for invalid in [LogicalOffset::new(1), before.allocated_end] {
+            assert!(matches!(
+                engine.truncate_partition(tp, invalid),
+                Err(EngineError::InvalidConfig(_))
+            ));
+        }
+        let result = engine.truncate_partition(tp, floor);
+        assert!(
+            matches!(result, Err(EngineError::OperationBusy(_))),
+            "{result:?}"
+        );
+        assert_eq!(engine.watermarks(tp).expect("refusal"), before);
+        assert_eq!(
+            engine.fetch(fetch(before.log_start)).expect("retained"),
+            original
+        );
+        assert_eq!(
+            files(&directory.0),
+            stored,
+            "journal and packs must not change"
+        );
+        control.release_sync();
+        append.join().expect("append thread").expect("tail ACK")
+    });
+    assert_eq!(tail.first_offset, floor);
+    let settled = engine.truncate_partition(tp, floor).expect("retry");
+    assert_eq!(settled.log_start, floor);
+    assert_eq!(settled.last_stable_offset, tail.visible_through);
+    let retained = engine.fetch(fetch(floor)).expect("retained tail");
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].batch_id, tail.batch_id);
+    assert_eq!(retained[0].payload, request(2, 0).payload);
+    drop(engine);
+
+    let path = directory.0.join("coordinator.ssj");
+    let journal = fs::read(&path).expect("settled journal");
+    let (reader, recovered) = CoordinatorJournal::open(&path).expect("decode checkpoint");
+    assert_eq!(
+        recovered.events.last(),
+        Some(&shardlog::JournalEvent::TruncateCheckpoint {
+            topic_partition: tp,
+            log_start: floor,
+            next_batch_id: tail.batch_id,
+            next_offset: tail.first_offset,
+            next_placement_sequence: tail.placement.sequence,
+        })
+    );
+    drop(reader);
+    let reopened = StreamEngine::open(config(&directory.0)).expect("reopen");
+    assert_eq!(reopened.watermarks(tp).expect("replay"), settled);
+    assert_eq!(reopened.fetch(fetch(floor)).expect("replay tail"), retained);
+    assert_eq!(fs::read(path).expect("replayed journal"), journal);
+}
+
+#[test]
+fn retention_after_an_unknown_write_is_not_busy() {
+    let directory = Directory::new();
+    let (engine, floor) = local_with_prefix(&directory);
+    let control = Arc::new(Control::new(false, true));
+    control.release_sync();
+    engine.shards[0].install_retention_control_for_test(control);
+    assert!(matches!(
+        engine.append(request(2, 0)),
+        Err(EngineError::WorkerStopped(_))
+    ));
+    let before = engine.watermarks(partition(0)).expect("ambiguous tail");
+    assert_eq!(before.last_stable_offset, floor);
+    assert!(before.allocated_end > floor);
+    let stored = files(&directory.0);
+    assert!(matches!(
+        engine.truncate_partition(partition(0), floor),
+        Err(EngineError::InvalidConfig(_))
+    ));
+    assert_eq!(engine.watermarks(partition(0)).expect("refusal"), before);
+    assert_eq!(files(&directory.0), stored);
+}
+
+#[test]
+fn native_retention_busy_precedes_checkpoint_entry() {
+    let directory = Directory::new();
+    let (engine, id) = native(config(&directory.0));
+    let floor = engine
+        .append(request(1, 0))
+        .expect("prefix")
+        .visible_through;
+    let control = Arc::new(Control::new(false, false));
+    engine.shards[0].install_retention_control_for_test(Arc::clone(&control));
+    std::thread::scope(|scope| {
+        let _release = Release(Arc::clone(&control));
+        let append = scope.spawn(|| engine.append(request(2, 0)));
+        control.wait(false);
+        let owner = engine.native_generation.as_ref().expect("installed owner");
+        let stored = files(&directory.0);
+        let failure = engine
+            .coordinators
+            .native_checkpoint(Arc::clone(owner), partition(0), floor)
+            .expect_err("pending reservation must pin the checkpoint");
+        assert!(!failure.may_have_committed);
+        assert!(matches!(failure.cause, EngineError::OperationBusy(_)));
+        assert_eq!(files(&directory.0), stored);
+        control.release_sync();
+        append.join().expect("append thread").expect("tail ACK");
+    });
+    let facts = checkpoint(&engine, 0, floor.get()).facts();
+    drop(engine);
+    let reopened = StreamEngine::reopen_native_generation(config(&directory.0), limits(), id)
+        .expect("checked replay");
+    let replayed = checkpoint(&reopened, 0, floor.get());
+    assert!(replayed.replayed());
+    assert_eq!(replayed.facts(), facts);
+}
+
 #[test]
 fn checkpoint_join_drains_real_ticket_and_keeps_same_worker_borrow() {
     let directory = Directory::new();
