@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### 0.4.3
+
+- Wake the responsible durable sink worker for checkpoint and atomic decision
+  waits. Asynchronous appends retain their 10 ms batching window.
+  Failed callbacks retain their own backoff and checkpoints still require
+  successful application or proof of an existing commit.
+- Add [per-append checkpoint timing](docs/BENCHMARKING.md) to the benchmark
+  harness. Public APIs and on-disk formats are unchanged.
+
 ## 0.4.2
 
 This release brings the 0.4.0 and 0.4.1 changes to all eleven published

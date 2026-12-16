@@ -23,6 +23,7 @@ use crate::{
 mod bounded_resume;
 pub use bounded_resume::NativeResumeSinkOutcome;
 
+const ASYNC_BATCH_WINDOW: Duration = Duration::from_millis(10);
 const RETRY_MIN: Duration = Duration::from_millis(10);
 const RETRY_MAX: Duration = Duration::from_secs(1);
 const MAX_COMMANDS_PER_TICK: usize = 256;
@@ -522,7 +523,52 @@ enum Command {
     PendingGroups {
         response: std::sync::mpsc::SyncSender<EngineResult<Vec<DurableAtomicGroup>>>,
     },
+    Wake,
     Shutdown,
+}
+
+// Only synchronous callers register. One wake interrupts a worker already
+// batching, and the count covers the opposite race (wait before enqueue).
+#[derive(Default)]
+struct FlushDemand {
+    waiters: AtomicUsize,
+    wake_queued: AtomicBool,
+}
+
+struct DeliveryWait<'a>(&'a FlushDemand);
+
+impl Drop for DeliveryWait<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl FlushDemand {
+    fn register(&self, sender: &Sender<Command>) -> EngineResult<DeliveryWait<'_>> {
+        let first = self.waiters.fetch_add(1, Ordering::AcqRel) == 0;
+        let guard = DeliveryWait(self);
+        // A stalled callback can outlive any number of waiter timeouts.
+        // Reuse its outstanding wake until the worker consumes it.
+        if first
+            && !self.wake_queued.swap(true, Ordering::AcqRel)
+            && sender.send(Command::Wake).is_err()
+        {
+            self.wake_queued.store(false, Ordering::Release);
+            return Err(EngineError::DurableSinkUnavailable(
+                "delivery worker stopped".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    fn consume_wake(&self) {
+        // Acquire registrations which reused the wake before checking demand.
+        self.wake_queued.swap(false, Ordering::AcqRel);
+    }
+
+    fn due(&self, deadline: Option<Instant>, now: Instant) -> bool {
+        deadline.is_some_and(|at| at <= now || self.waiters.load(Ordering::Acquire) != 0)
+    }
 }
 
 struct PartitionDelivery {
@@ -554,6 +600,7 @@ struct StatsState {
 }
 
 struct SharedProgress {
+    demand: Box<[FlushDemand]>,
     checkpoints: Mutex<HashMap<TopicPartition, DurableSinkCheckpoint>>,
     changed: Condvar,
     finalized_groups: Mutex<HashSet<DurableAtomicGroup>>,
@@ -634,7 +681,12 @@ pub(crate) fn recovery_dispatcher_bytes(
     config
         .options
         .worker_count
-        .checked_mul(size_of::<JoinHandle<()>>() + size_of::<Sender<Command>>())?
+        .checked_mul(
+            size_of::<JoinHandle<()>>()
+                + size_of::<Sender<Command>>()
+                + size_of::<FlushDemand>()
+                + size_of::<Command>(),
+        )?
         .checked_add(shards.checked_mul(size_of::<(ShardId, Arc<dyn DurableAppendSink>)>())?)?
         .checked_add(
             config
@@ -775,6 +827,9 @@ impl DurableSinkDispatcher {
             max_bytes,
         });
         let shared = Arc::new(SharedProgress {
+            demand: (0..options.worker_count)
+                .map(|_| FlushDemand::default())
+                .collect(),
             checkpoints: Mutex::new(HashMap::new()),
             changed: Condvar::new(),
             finalized_groups: Mutex::new(HashSet::new()),
@@ -807,6 +862,7 @@ impl DurableSinkDispatcher {
                     // including unwinding and bounded dispatcher detachment.
                     let ownership = worker_ownership;
                     run_dispatcher(
+                        worker_index,
                         receiver,
                         worker_factory,
                         worker_sinks,
@@ -969,6 +1025,7 @@ impl DurableSinkDispatcher {
     }
 
     pub(crate) fn wait_for(&self, target: DurableSinkCheckpoint) -> EngineResult<()> {
+        let mut registration = None;
         let mut checkpoints =
             self.shared.checkpoints.lock().map_err(|_| {
                 EngineError::DurableSinkUnavailable("checkpoint lock poisoned".into())
@@ -995,6 +1052,9 @@ impl DurableSinkDispatcher {
                     "sink catch-up exceeded the configured recovery timeout".into(),
                 ));
             }
+            if registration.is_none() {
+                registration = Some(self.register_wait(target.topic_partition)?);
+            }
             let (next, timed_out) = self
                 .shared
                 .changed
@@ -1012,6 +1072,7 @@ impl DurableSinkDispatcher {
     }
 
     pub(crate) fn wait_for_decision(&self, group: DurableAtomicGroup) -> EngineResult<()> {
+        let mut registration = None;
         let mut finalized = self.shared.finalized_groups.lock().map_err(|_| {
             EngineError::DurableSinkUnavailable("atomic decision lock poisoned".into())
         })?;
@@ -1030,6 +1091,9 @@ impl DurableSinkDispatcher {
                 return Err(EngineError::DurableSinkUnavailable(
                     "atomic decision exceeded the configured recovery timeout".into(),
                 ));
+            }
+            if registration.is_none() {
+                registration = Some(self.register_wait(group.topic_partition)?);
             }
             let (next, timed_out) = self
                 .shared
@@ -1091,11 +1155,27 @@ impl DurableSinkDispatcher {
     }
 
     fn sender_for(&self, topic_partition: TopicPartition) -> &Sender<Command> {
+        &self.senders[self.worker_index(topic_partition)]
+    }
+
+    fn register_wait(&self, partition: TopicPartition) -> EngineResult<DeliveryWait<'_>> {
+        let index = self.worker_index(partition);
+        self.shared.demand[index].register(&self.senders[index])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiter_count(&self, partition: TopicPartition) -> usize {
+        self.shared.demand[self.worker_index(partition)]
+            .waiters
+            .load(Ordering::Acquire)
+    }
+
+    fn worker_index(&self, topic_partition: TopicPartition) -> usize {
         let topic = topic_partition.topic_id.get();
         let folded_topic = (topic as u64) ^ ((topic >> 64) as u64);
         let partition = u64::from(topic_partition.partition_id.get());
         let hash = folded_topic ^ partition.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        &self.senders[hash as usize % self.senders.len()]
+        hash as usize % self.senders.len()
     }
 }
 
@@ -1148,12 +1228,14 @@ impl Drop for DurableSinkDispatcher {
 }
 
 fn run_dispatcher(
+    worker_index: usize,
     receiver: Receiver<Command>,
     factory: Arc<dyn DurableAppendSinkFactory>,
     sinks: Arc<HashMap<ShardId, Arc<dyn DurableAppendSink>>>,
     atomic_visibility: DurableSinkAtomicVisibility,
     shared: Arc<SharedProgress>,
 ) {
+    let demand = &shared.demand[worker_index];
     let mut partitions: HashMap<TopicPartition, PartitionDelivery> = HashMap::new();
     let mut decisions = VecDeque::new();
     let mut processing_wake: Option<Instant> = None;
@@ -1183,6 +1265,7 @@ fn run_dispatcher(
                 &mut decisions,
                 atomic_visibility,
                 &shared,
+                demand,
                 &mut schedule_flush,
             ) {
                 break;
@@ -1198,6 +1281,7 @@ fn run_dispatcher(
                             &mut decisions,
                             atomic_visibility,
                             &shared,
+                            demand,
                             &mut schedule_flush,
                         ) {
                             break 'worker;
@@ -1211,9 +1295,9 @@ fn run_dispatcher(
 
         let now = Instant::now();
         if schedule_flush && flush_at.is_none() {
-            flush_at = Some(now + RETRY_MIN);
+            flush_at = Some(now + ASYNC_BATCH_WINDOW);
         }
-        let flush_due = flush_at.is_some_and(|deadline| deadline <= now);
+        let flush_due = demand.due(flush_at, now);
         let processing_due = processing_wake.is_some_and(|deadline| deadline <= now);
         if !flush_due && !processing_due {
             continue;
@@ -1243,6 +1327,7 @@ fn handle_command(
     decisions: &mut VecDeque<QueuedDecision>,
     atomic_visibility: DurableSinkAtomicVisibility,
     shared: &SharedProgress,
+    demand: &FlushDemand,
     schedule_flush: &mut bool,
 ) -> bool {
     match command {
@@ -1300,6 +1385,10 @@ fn handle_command(
         Command::PendingGroups { response } => {
             let result = invoke_factory(|| factory.pending_atomic_groups());
             let _ = response.send(result);
+            true
+        }
+        Command::Wake => {
+            demand.consume_wake();
             true
         }
         Command::Shutdown => false,
@@ -1520,4 +1609,35 @@ fn validate_checkpoint(
 
 fn elapsed_micros(started_at: Instant) -> u64 {
     u64::try_from(started_at.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_wake_survives_timeouts_without_growing_the_queue() {
+        let (sender, receiver) = channel();
+        let demand = FlushDemand::default();
+        let now = Instant::now();
+        let batching = Some(now + ASYNC_BATCH_WINDOW);
+        assert!(!demand.due(batching, now));
+        for _ in 0..1024 {
+            drop(demand.register(&sender).expect("short wait"));
+        }
+        let waiter = demand.register(&sender).expect("wait for append");
+        assert!(matches!(receiver.try_recv(), Ok(Command::Wake)));
+        demand.consume_wake();
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+        // A wait alone cannot cause a busy loop. Both a pending batch and
+        // new work arriving after the wake are eligible immediately.
+        assert!(!demand.due(None, now));
+        assert!(demand.due(batching, now));
+        drop(waiter);
+        assert!(!demand.due(batching, now));
+        assert!(demand.due(batching, now + ASYNC_BATCH_WINDOW));
+        drop(receiver);
+        assert!(demand.register(&sender).is_err());
+        assert_eq!(demand.waiters.load(Ordering::Acquire), 0);
+    }
 }

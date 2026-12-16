@@ -25,11 +25,24 @@ latency percentiles, the final durable sync, and optional pass/fail gates.
 Never compare runs without recording the filesystem, hardware, batch size,
 record count, concurrency, shard count, and durability spelling.
 
-The harness also accepts `--sink-mode none|noop|slow|failed`.
+The harness also accepts `--sink-mode none|noop|checkpoint|slow|failed`.
 `--sink-delay-us` controls the slow callback. Failed mode uses availability
 policy so it measures bounded notification dropping rather than intentionally
 blocking forever at the lag limit. Sink backlog, checkpoint age, retries,
 failures, and dirty partitions are included in the JSON.
+
+Use `checkpoint` to include a wait for each batch's sink checkpoint in the
+latency percentiles. It uses the same in-memory callback as `noop`, which
+drains at the end. The extra `sink.mean_checkpoint_wait_ms` field averages the
+time each caller waits after its WAL append returns. The wait can be very
+short when a worker has already published the checkpoint. The measurement
+includes no external storage or indexing cost beyond the local WAL.
+
+```shell
+cargo run --locked --release -p shard-stream-bench -- \
+  --sink-mode checkpoint --durability leader --shards 8 --partitions 16 \
+  --concurrency 1 --batches 160 --payload-bytes 65536 --records-per-batch 64
+```
 
 Run the five-pair regression gate against the checked-out `origin/main` with:
 

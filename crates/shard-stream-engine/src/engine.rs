@@ -3688,6 +3688,70 @@ mod tests {
     }
 
     #[test]
+    fn durable_sink_waiters_observe_only_applied_checkpoints() {
+        let temp = TempDir::new("durable-sink-waiters");
+        let control = Arc::new(RecordingSinkControl {
+            block: AtomicBool::new(true),
+            ..RecordingSinkControl::default()
+        });
+        let engine = StreamEngine::open_with_durable_sink(
+            config(&temp.0),
+            recording_sink_config(&control, DurableSinkOptions::default()),
+        )
+        .expect("open");
+        let partition = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
+        engine
+            .create_topic(TopicConfig {
+                topic_id: partition.topic_id,
+                partitions: 1,
+                shards: None,
+            })
+            .expect("topic");
+        let target = DurableSinkCheckpoint {
+            topic_partition: partition,
+            next_placement_sequence: PlacementSequence::new(1),
+            next_offset: LogicalOffset::new(2),
+        };
+        let dispatcher = engine.durable_sink.as_ref().expect("dispatcher");
+        std::thread::scope(|scope| {
+            let early = scope.spawn(|| engine.wait_for_durable_sink_checkpoint(target));
+            wait_for_test(|| dispatcher.waiter_count(partition) == 1);
+            let mut request = append_request(1, b"two-record batch", None);
+            request.record_count = 2;
+            engine.append(request).expect("local append");
+            wait_for_test(|| control.entered.load(Ordering::Acquire));
+            let late = scope.spawn(|| engine.wait_for_durable_sink_checkpoint(target));
+            wait_for_test(|| dispatcher.waiter_count(partition) == 2);
+            let checkpoint = engine.durable_sink_checkpoint(partition);
+            let returned_early = early.is_finished() || late.is_finished();
+            control.block.store(false, Ordering::Release);
+            assert_eq!(
+                checkpoint.expect("checkpoint"),
+                Some(DurableSinkCheckpoint::initial(partition))
+            );
+            assert!(!returned_early);
+            for waiter in [early, late] {
+                waiter.join().expect("waiter").expect("published progress");
+            }
+        });
+        assert_eq!(dispatcher.waiter_count(partition), 0);
+
+        // With no waiter, the next append must still advance the sink on its own.
+        engine
+            .append(append_request(2, b"async", None))
+            .expect("second append");
+        wait_for_test(|| engine.durable_sink_stats().applied_appends == 2);
+        engine
+            .wait_for_durable_sink_checkpoint(DurableSinkCheckpoint {
+                next_placement_sequence: PlacementSequence::new(2),
+                next_offset: LogicalOffset::new(3),
+                ..target
+            })
+            .expect("already applied");
+        assert_eq!(control.state.lock().expect("sink").appends.len(), 2);
+    }
+
+    #[test]
     fn durable_sink_retry_backoff_does_not_stall_healthy_partitions() {
         let temp = TempDir::new("durable-sink-retry-isolation");
         let failed_partition = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
@@ -3712,10 +3776,13 @@ mod tests {
                 shards: None,
             })
             .expect("topic");
+        let failures_started = Instant::now();
         engine
             .append(append_request(1, b"permanently-failing", None))
             .expect("durable failed-partition append");
         wait_for_test(|| engine.durable_sink_stats().retry_attempts >= 6);
+        // Six failures require the first five backoffs (10 + 20 + 40 + 80 + 160 ms).
+        assert!(failures_started.elapsed() >= Duration::from_millis(310));
 
         let mut healthy = append_request(2, b"healthy", None);
         healthy.partition_id = LogicalPartitionId::new(1);

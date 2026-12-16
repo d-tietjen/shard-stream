@@ -254,6 +254,15 @@ threads. `validate_append` is the one exception: it runs before offset
 reservation on the producer caller and therefore must be bounded and must not
 perform sink I/O.
 
+Each worker drains up to 256 available commands and can batch asynchronous
+work for 10 ms. An outstanding checkpoint or atomic decision wait asks the
+responsible worker to apply ready work after the current drain. This also
+works when the wait begins before the append arrives. The worker applies up
+to 64 consecutive appends per partition per pass. Failures back off
+independently from 10 ms up to one second, even with a waiter. Idle workers
+sleep. `StreamEngine::wait_for_durable_sink_checkpoint` returns success only
+once both the placement sequence and logical offset reach the target.
+
 `DurableSinkOptions` controls:
 
 - blocking or background startup recovery;
