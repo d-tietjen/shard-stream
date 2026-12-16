@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.3 (unreleased)
+
+- `StreamEngine::truncate_partition` now returns `EngineError::OperationBusy`
+  when an in-flight append starts at the requested stable end. The checkpoint
+  stays unchanged. A later retention pass can retry after the append settles.
+  Invalid boundaries and uncertain write outcomes still fail. The journal and
+  pack formats are unchanged.
+
 ## 0.4.2
 
 This release brings the 0.4.0 and 0.4.1 changes to all eleven published

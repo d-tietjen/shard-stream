@@ -177,6 +177,9 @@ pub(crate) struct PartitionState {
     contiguous_log_end: LogicalOffset,
     next_stable_batch: u128,
     last_stable_offset: LogicalOffset,
+    // A failed write with an unknown outcome also leaves a Pending batch.
+    // Only recovery can distinguish its durable records from a missing write.
+    append_outcome_unknown: bool,
     next_replicated_batch: u128,
     replicated_high_watermark: LogicalOffset,
     atomic_groups: HashMap<u128, AtomicGroupRuntime>,
@@ -203,6 +206,7 @@ impl PartitionState {
             contiguous_log_end: LogicalOffset::new(0),
             next_stable_batch: 0,
             last_stable_offset: LogicalOffset::new(0),
+            append_outcome_unknown: false,
             next_replicated_batch: 0,
             replicated_high_watermark: LogicalOffset::new(0),
             atomic_groups: HashMap::new(),
@@ -2459,13 +2463,16 @@ fn fail(
         mark_batch(state, reservation, BatchStatus::Aborted, 0)?;
         rollback_atomic_chunk(state, reservation)?;
         finish_query_lineage_batch(state, reservation);
-    } else if state
-        .batches
-        .get(reservation.batch_id.get())
-        .is_some_and(|batch| batch.query_lineage_active)
-    {
-        // The actual worker did not prove no-write. No rollback/renewal fact.
-        state.query_lineage.deny();
+    } else {
+        state.append_outcome_unknown = true;
+        if state
+            .batches
+            .get(reservation.batch_id.get())
+            .is_some_and(|batch| batch.query_lineage_active)
+        {
+            // The actual worker did not prove no-write. No rollback/renewal fact.
+            state.query_lineage.deny();
+        }
     }
     Ok(())
 }
@@ -2756,6 +2763,23 @@ fn truncate_complete(
             },
         );
     if next_offset != log_start {
+        // At the stable frontier the checkpoint would use the sequencer end.
+        // Refuse before any journal effect while an append owns that interval.
+        if log_start == watermarks.last_stable_offset
+            && !state.append_outcome_unknown
+            && state
+                .batches
+                .get(state.next_stable_batch)
+                .is_some_and(|batch| {
+                    batch.status == BatchStatus::Pending
+                        && batch.reservation.first_offset == log_start
+                        && batch.reservation.last_offset < next_offset
+                })
+        {
+            return Err(EngineError::OperationBusy(
+                "retention reached an in-flight append",
+            ));
+        }
         return Err(EngineError::InvalidConfig(
             "retention cannot discard an unresolved sequencer tail".into(),
         ));

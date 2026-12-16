@@ -131,6 +131,10 @@ The newest created pack for each shard remains a live anchor.
 `truncate_partition` applies the installed sink checkpoint and guard before
 parking the physical shard workers. The original coordinator then checks the
 stable boundary, batch and atomic-group boundaries, and unresolved tails.
+If an append is still in flight at the requested stable end, the coordinator
+returns `EngineError::OperationBusy` before writing a checkpoint. The caller
+can defer that partition until a later maintenance pass. A pending atomic
+decision, an invalid boundary or an uncertain write remains a hard failure.
 The actual journal writer force-syncs its SSJ3 checkpoint and settles the
 original prefix before returning. A same-floor request can reuse an existing
 checkpoint. A mixed pack stays until the actual checkpoint for every

@@ -2006,6 +2006,12 @@ impl StreamEngine {
         self.coordinators.all_partitions()
     }
 
+    /// Advances the retained prefix to a stable batch boundary.
+    ///
+    /// If an in-flight append owns the batch at the requested stable end,
+    /// [`EngineError::OperationBusy`] leaves the checkpoint and retained
+    /// records unchanged. Retry on a later maintenance pass after the append
+    /// settles. Invalid boundaries and uncertain writes still fail.
     pub fn truncate_partition(
         &self,
         topic_partition: TopicPartition,
@@ -4158,6 +4164,10 @@ mod tests {
         let watermarks = engine.watermarks(partition).expect("watermarks");
         assert_eq!(watermarks.contiguous_log_end, LogicalOffset::new(4));
         assert_eq!(watermarks.last_stable_offset, LogicalOffset::new(1));
+        assert!(matches!(
+            engine.truncate_partition(partition, watermarks.last_stable_offset),
+            Err(EngineError::InvalidConfig(_))
+        ));
         assert_eq!(
             engine
                 .fetch(fetch_request(0))
