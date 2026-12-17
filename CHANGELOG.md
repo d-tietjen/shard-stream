@@ -1,6 +1,18 @@
 # Changelog
 
-## 0.4.3 (unreleased)
+## 0.4.4 (unreleased)
+
+- Wake the responsible durable sink worker for checkpoint and atomic decision
+  waits. Asynchronous appends retain their 10 ms batching window.
+  Failed callbacks retain their own backoff and checkpoints still require
+  successful application or proof of an existing commit.
+- During blocking recovery, wait for separate atomic decisions only in
+  `CommittedOnly` mode. Replaying committed groups in `AllDurable` mode
+  previously timed out after the append was already applied.
+- Add [per-append checkpoint timing](docs/BENCHMARKING.md) to the benchmark
+  harness. Public APIs and on-disk formats are unchanged.
+
+## 0.4.3
 
 - `StreamEngine::truncate_partition` now returns `EngineError::OperationBusy`
   when an in-flight append starts at the requested stable end. The checkpoint

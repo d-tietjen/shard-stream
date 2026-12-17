@@ -9,13 +9,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use clap::{Parser, ValueEnum};
 use serde::Serialize;
-use shard_stream_core::{LogicalOffset, LogicalPartitionId, ShardId, TopicId, TopicPartition};
+use shard_stream_core::{
+    LogicalOffset, LogicalPartitionId, PlacementSequence, ShardId, TopicId, TopicPartition,
+};
 use shard_stream_engine::{
     DurableAppend, DurableAppendSink, DurableAppendSinkFactory, DurableSinkApply,
     DurableSinkCheckpoint, DurableSinkConfig, DurableSinkLagPolicy, DurableSinkOptions,
     DurableSinkStats, EngineConfig, EngineError, EngineResult, StreamEngine, TopicConfig,
 };
-use shard_stream_protocol::{AppendRequest, Durability, ProducerIdentity};
+use shard_stream_protocol::{AppendRequest, AppendResponse, Durability, ProducerIdentity};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum DurabilityArg {
@@ -49,6 +51,8 @@ impl DurabilityArg {
 enum SinkMode {
     None,
     Noop,
+    /// Include the no-op sink checkpoint wait in every batch latency.
+    Checkpoint,
     Slow,
     Failed,
 }
@@ -58,6 +62,7 @@ impl SinkMode {
         match self {
             Self::None => "none",
             Self::Noop => "noop",
+            Self::Checkpoint => "checkpoint",
             Self::Slow => "slow",
             Self::Failed => "failed",
         }
@@ -82,7 +87,7 @@ struct Args {
     concurrency: usize,
     #[arg(long, value_enum, default_value_t = DurabilityArg::Leader)]
     durability: DurabilityArg,
-    /// Durable sink behavior used to measure disabled, healthy, slow, and failed paths.
+    /// Durable sink behavior. Use `checkpoint` to wait after each append.
     #[arg(long, value_enum, default_value_t = SinkMode::None)]
     sink_mode: SinkMode,
     /// Per-append callback delay used by `--sink-mode slow`.
@@ -128,6 +133,8 @@ struct GateDocument {
 struct SinkDocument {
     mode: &'static str,
     delay_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mean_checkpoint_wait_ms: Option<f64>,
     drain_ms: f64,
     pending_items: u64,
     pending_bytes: u64,
@@ -234,6 +241,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let failed = &failed;
             workers.push(scope.spawn(move || {
                 let mut local_latencies = Vec::new();
+                let mut local_wait = Duration::ZERO;
                 let mut local_first = None;
                 let mut producer_sequences = vec![0_u64; args.partitions as usize];
                 loop {
@@ -268,6 +276,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         extension_context: None,
                     }) {
                         Ok(response) => {
+                            if args.sink_mode == SinkMode::Checkpoint {
+                                let waiting = Instant::now();
+                                if let Err(error) = wait_for_sink(&engine, partition_id, response) {
+                                    failed.store(true, Ordering::Relaxed);
+                                    return Err(error);
+                                }
+                                local_wait += waiting.elapsed();
+                            }
                             if args.idempotent_producers {
                                 producer_sequences[partition_index] = producer_sequences
                                     [partition_index]
@@ -288,7 +304,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                Ok((local_latencies, local_first))
+                Ok((local_latencies, local_first, local_wait))
             }));
         }
         workers
@@ -298,12 +314,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let mut latencies = Vec::with_capacity(usize::try_from(args.batches).unwrap_or(usize::MAX));
     let mut first_offset = None::<LogicalOffset>;
+    let mut checkpoint_wait = Duration::ZERO;
     for result in thread_results {
-        let (mut local_latencies, local_first) =
-            result
-                .map_err(|_| "benchmark worker panicked")?
-                .map_err(|error| format!("benchmark append failed: {error}"))?;
+        let (mut local_latencies, local_first, local_wait) = result
+            .map_err(|_| "benchmark worker panicked")?
+            .map_err(|error| format!("benchmark append failed: {error}"))?;
         latencies.append(&mut local_latencies);
+        checkpoint_wait += local_wait;
         if let Some(local_first) = local_first {
             first_offset =
                 Some(first_offset.map_or(local_first, |current| current.min(local_first)));
@@ -313,7 +330,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     engine.sync()?;
     let durable_sync_ms = duration_ms(durable_sync_started.elapsed());
     let sink_drain_started = Instant::now();
-    if matches!(args.sink_mode, SinkMode::Noop | SinkMode::Slow) {
+    if matches!(
+        args.sink_mode,
+        SinkMode::Noop | SinkMode::Checkpoint | SinkMode::Slow
+    ) {
         let partitions = (0..args.partitions)
             .map(|partition| {
                 TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(partition))
@@ -392,6 +412,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         sink: sink_document(
             args.sink_mode,
             args.sink_delay_us,
+            (args.sink_mode == SinkMode::Checkpoint)
+                .then(|| duration_ms(checkpoint_wait) / args.batches as f64),
             sink_drain_ms,
             sink_stats,
         ),
@@ -425,6 +447,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("one or more benchmark gates failed".into());
     }
     Ok(())
+}
+
+fn wait_for_sink(
+    engine: &StreamEngine,
+    partition_id: LogicalPartitionId,
+    response: AppendResponse,
+) -> Result<(), String> {
+    let sequence = response
+        .placement
+        .sequence
+        .get()
+        .checked_add(1)
+        .ok_or("placement sequence overflow")?;
+    let offset = response
+        .last_offset
+        .get()
+        .checked_add(1)
+        .ok_or("logical offset overflow")?;
+    engine
+        .wait_for_durable_sink_checkpoint(DurableSinkCheckpoint {
+            topic_partition: TopicPartition::new(TopicId::new(1), partition_id),
+            next_placement_sequence: PlacementSequence::new(sequence),
+            next_offset: LogicalOffset::new(offset),
+        })
+        .map_err(|error| error.to_string())
 }
 
 fn validate_args(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
@@ -543,12 +590,14 @@ fn benchmark_sink_config(mode: SinkMode, delay_us: u64) -> DurableSinkConfig {
 fn sink_document(
     mode: SinkMode,
     delay_us: u64,
+    mean_checkpoint_wait_ms: Option<f64>,
     drain_ms: f64,
     stats: DurableSinkStats,
 ) -> SinkDocument {
     SinkDocument {
         mode: mode.name(),
         delay_us,
+        mean_checkpoint_wait_ms,
         drain_ms,
         pending_items: stats.pending_items,
         pending_bytes: stats.pending_bytes,
