@@ -1072,6 +1072,11 @@ impl DurableSinkDispatcher {
     }
 
     pub(crate) fn wait_for_decision(&self, group: DurableAtomicGroup) -> EngineResult<()> {
+        // AllDurable publishes the append at checkpoint advancement. It never
+        // enqueues a separate decision for the worker to apply during replay.
+        if self.options.atomic_visibility != DurableSinkAtomicVisibility::CommittedOnly {
+            return Ok(());
+        }
         let mut registration = None;
         let mut finalized = self.shared.finalized_groups.lock().map_err(|_| {
             EngineError::DurableSinkUnavailable("atomic decision lock poisoned".into())

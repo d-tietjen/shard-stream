@@ -2747,10 +2747,14 @@ mod tests {
                 if append.delivery == DurableAppendDelivery::Stage
                     && let Some(group) = append.atomic_group
                 {
-                    state.staged.insert(DurableAtomicGroup {
+                    let group = DurableAtomicGroup {
                         topic_partition: append.topic_partition(),
                         transaction_id: group.transaction_id,
-                    });
+                    };
+                    // Replay can finalize the group before its stage callback.
+                    if !state.decisions.iter().any(|d| d.group == group) {
+                        state.staged.insert(group);
+                    }
                 }
                 state.appends.push(append.clone());
             }
@@ -3561,6 +3565,60 @@ mod tests {
         let state = control.state.lock().expect("state");
         assert_eq!(state.appends.len(), 1);
         assert_eq!(state.appends[0].payload.as_ref(), b"survives-failover");
+    }
+
+    #[test]
+    fn blocking_replay_waits_only_for_decisions_the_sink_receives() {
+        use crate::DurableSinkAtomicVisibility::{AllDurable, CommittedOnly};
+
+        let temp = TempDir::new("durable-sink-replay-decisions");
+        let engine_config = config(&temp.0);
+        let partition = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
+        {
+            let engine = StreamEngine::open(engine_config.clone()).expect("open without sink");
+            engine
+                .create_topic(TopicConfig {
+                    topic_id: TopicId::new(1),
+                    partitions: 1,
+                    shards: None,
+                })
+                .expect("create topic");
+            engine
+                .append(atomic_request(1, 91, 0, b"committed"))
+                .expect("append before commit");
+            engine.commit_atomic_group(partition, 91).expect("commit");
+        }
+
+        for atomic_visibility in [AllDurable, CommittedOnly] {
+            let control = Arc::new(RecordingSinkControl::default());
+            let options = DurableSinkOptions {
+                atomic_visibility,
+                recovery_timeout: Duration::from_secs(2),
+                ..DurableSinkOptions::default()
+            };
+            let _engine = StreamEngine::open_with_durable_sink(
+                engine_config.clone(),
+                recording_sink_config(&control, options),
+            )
+            .expect("blocking replay");
+            let state = control.state.lock().expect("state");
+            assert_eq!(
+                state.checkpoints[&partition].next_offset,
+                LogicalOffset::new(1)
+            );
+            assert_eq!(state.appends.len(), 1);
+            assert_eq!(state.appends[0].payload.as_ref(), b"committed");
+            assert!(state.staged.is_empty());
+            if atomic_visibility == AllDurable {
+                assert!(state.decisions.is_empty());
+                assert_eq!(state.appends[0].delivery, DurableAppendDelivery::Publish);
+            } else {
+                assert_eq!(state.appends[0].delivery, DurableAppendDelivery::Stage);
+                assert_eq!(state.decisions.len(), 1);
+                assert_eq!(state.decisions[0].group.transaction_id, 91);
+                assert_eq!(state.decisions[0].outcome, AtomicGroupState::Committed);
+            }
+        }
     }
 
     #[test]

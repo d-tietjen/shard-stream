@@ -282,6 +282,10 @@ bytes, checkpoint age, retries, failures, dropped notifications, and dirty
 partitions. The sink checkpoint automatically pins retention, so availability
 mode can increase disk usage until catch-up.
 
+In the default `AllDurable` mode, the sink publishes each append when its
+checkpoint advances. Blocking recovery waits for that checkpoint without
+requiring a separate atomic decision from the sink.
+
 In `CommittedOnly` mode, unresolved atomic chunks are delivered as
 `DurableAppendDelivery::Stage`. The shared sink must durably stage them,
 declare `supports_committed_only`, implement `pending_atomic_groups`, and make
