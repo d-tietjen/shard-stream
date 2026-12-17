@@ -5,7 +5,7 @@ The public workspace publishes one lockstep version across eleven crates.
 `shard-stream-bench` is an internal harness; neither is published.
 
 See [`CHANGELOG.md`](../CHANGELOG.md) for changes and compatibility guidance
-for `0.4.3`. Updating the workspace version does not publish or reserve it.
+for `0.4.4`. Updating the workspace version does not publish or reserve it.
 Check the registry versions and release tags before publishing. Published
 packages and release tags remain immutable.
 
@@ -60,8 +60,8 @@ After the final upload, verify docs.rs and install the exact server version in
 a clean directory. Record the approved publication commit with a fresh
 annotated `vMAJOR.MINOR.PATCH` tag matching the workspace version. Confirm the
 tag resolves to the same commit used for every package. Keep the existing
-`v0.1.0`, `v0.2.0`, `v0.3.0`, and `v0.4.2` tags immutable. Publishing and
-tagging are deliberately manual external actions requiring release approval.
+`v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.4.2` and `v0.4.3` tags immutable. Publishing
+and tagging are manual external actions requiring release approval.
 
 ## Private update
 
