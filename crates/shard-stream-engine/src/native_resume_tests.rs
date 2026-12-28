@@ -453,17 +453,37 @@ fn a_real_late_ticket_is_physically_joined_and_raw_completion_retained_before_fa
 }
 
 #[derive(Debug, Default)]
-struct LegacyOnly(AtomicUsize);
+struct LegacyOnly(Mutex<Vec<u64>>);
 impl ReplicationTransport for LegacyOnly {
     fn install_progress(&self, _: ReplicationProgress) -> EngineResult<()> {
         Ok(())
     }
-    fn replicate(&self, _: ReplicaAppend, required: u32) -> EngineResult<u32> {
+    fn replicate(&self, batch: ReplicaAppend, required: u32) -> EngineResult<u32> {
         assert_eq!(required, 0);
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .lock()
+            .expect("replication offsets")
+            .push(batch.reservation.first_offset.get());
         Ok(0)
     }
 }
+#[test]
+fn recovered_replication_skips_the_aborted_sink_batch() {
+    let root = Temporary::new();
+    let cfg = config(&root.0);
+    let _ = crate::engine::tests::write_sink_history(
+        cfg.clone(),
+        partition(),
+        DurableSinkOptions::default(),
+    );
+    let transport = Arc::new(LegacyOnly::default());
+    let engine = StreamEngine::open_with_replication(cfg, transport.clone()).expect("reopen");
+    engine
+        .resume_recovered_replication(&[partition()])
+        .expect("replicate committed batches");
+    assert_eq!(*transport.0.lock().expect("replication offsets"), [0, 2]);
+}
+
 #[test]
 fn ordinary_enqueue_only_transport_stays_ordinary_and_strict_default_refuses_before_legacy_work() {
     let root = Temporary::new();
@@ -476,12 +496,12 @@ fn ordinary_enqueue_only_transport_stays_ordinary_and_strict_default_refuses_bef
             Instant::now() + Duration::from_secs(20),
         )
         .expect_err("old enqueue-only transport has no strict completion producer");
-    assert_eq!(transport.0.load(Ordering::Relaxed), 0);
+    assert!(transport.0.lock().expect("replication offsets").is_empty());
     assert!(error.outcomes().iter().any(|o| matches!(o,NativeResumeOutcome::ReplicationStarted { result: Err(error),.. } if matches!(error.engine_error(),Some(EngineError::UnsupportedDurability(_))))));
     handle
         .resume_recovered_replication(&[partition()])
         .expect("actual old public path uses shared original native loop");
-    assert_eq!(transport.0.load(Ordering::Relaxed), 3);
+    assert_eq!(*transport.0.lock().expect("replication offsets"), [0, 1, 2]);
 }
 
 #[test]
@@ -526,7 +546,7 @@ fn actual_partition_pass_caps_expired_entry_and_overflow_keep_same_recovered_own
         overflow.failure(),
         NativeResumeFailure::Work(NativeResumeRefusal::Capacity)
     ));
-    assert_eq!(transport.0.load(Ordering::Relaxed), 0);
+    assert!(transport.0.lock().expect("replication offsets").is_empty());
     assert!(
         error.engine_handle().ptr_eq(&handle)
             && refused.engine_handle().ptr_eq(&handle)
@@ -1610,7 +1630,7 @@ mod table_probe_regressions {
             let handle = with_sink(&root.0, factory.clone());
             let weak = handle.downgrade();
             let batch = handle
-                .fetch_stored_internal(fetch(), false)
+                .fetch_stored_internal(fetch(), FetchVisibility::Committed)
                 .expect("genuine stored native input")
                 .remove(0);
             let append = durable_append_from_stored(&handle.config, batch);

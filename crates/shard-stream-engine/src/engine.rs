@@ -25,8 +25,8 @@ use shardlog::{
 
 use crate::coordinator::{
     AppendIntent, CommittedBatchSet, CompleteAppend, ControlJournal, CoordinatorPool,
-    CoordinatorRouter, PrepareOutcome, PrepareReplicaOutcome, PreparedReplica, ReplicaIntent,
-    ReserveOutcome, VisibilityMode, recover_partition_states, retention_hints,
+    CoordinatorRouter, FetchVisibility, PrepareOutcome, PrepareReplicaOutcome, PreparedReplica,
+    ReplicaIntent, ReserveOutcome, VisibilityMode, recover_partition_states, retention_hints,
 };
 use crate::durable_sink::DurableSinkDispatcher;
 use crate::worker::{FetchCompletion, ProposedAppendOutcome, ShardHandle};
@@ -1609,13 +1609,13 @@ impl StreamEngine {
     }
 
     fn fetch_stored(&self, request: FetchRequest) -> EngineResult<Vec<StoredBatch>> {
-        self.fetch_stored_internal(request, false)
+        self.fetch_stored_internal(request, FetchVisibility::Committed)
     }
 
     fn fetch_stored_internal(
         &self,
         request: FetchRequest,
-        include_unresolved: bool,
+        visibility: FetchVisibility,
     ) -> EngineResult<Vec<StoredBatch>> {
         self.check_native_generation()?;
         request.validate().map_err(|error| {
@@ -1633,14 +1633,7 @@ impl StreamEngine {
         let bounds = self
             .coordinators
             .fetch_snapshot(topic_partition, request.start_offset)?;
-        let ordered_end = if include_unresolved {
-            bounds.physical_end
-        } else {
-            match request.mode {
-                FetchMode::Replicated => bounds.replicated_end,
-                FetchMode::Ordered | FetchMode::AsAvailable => bounds.ordered_end,
-            }
-        };
+        let ordered_end = bounds.end_for(visibility, request.mode);
 
         let (completion, completions) = channel();
         for (lane, shard) in self.shards.iter().enumerate() {
@@ -1693,7 +1686,7 @@ impl StreamEngine {
         let committed = Some(self.coordinators.committed_candidates(
             topic_partition,
             candidates,
-            include_unresolved,
+            visibility,
         )?);
         let selection = select_fetch_plan(
             &shard_plans,
@@ -3617,6 +3610,140 @@ mod tests {
                 assert_eq!(state.decisions.len(), 1);
                 assert_eq!(state.decisions[0].group.transaction_id, 91);
                 assert_eq!(state.decisions[0].outcome, AtomicGroupState::Committed);
+            }
+        }
+    }
+
+    // Record actual live delivery for comparison with both recovery paths.
+    pub(super) fn write_sink_history(
+        config: EngineConfig,
+        partition: TopicPartition,
+        options: DurableSinkOptions,
+    ) -> (Vec<DurableAppend>, Vec<DurableAtomicDecision>) {
+        use crate::DurableSinkAtomicVisibility::CommittedOnly;
+        use AtomicGroupState::{Aborted, Committed};
+
+        let control = Arc::new(RecordingSinkControl::default());
+        let engine =
+            StreamEngine::open_with_durable_sink(config, recording_sink_config(&control, options))
+                .expect("open live sink");
+        engine
+            .create_topic(TopicConfig {
+                topic_id: partition.topic_id,
+                partitions: 1,
+                shards: None,
+            })
+            .expect("create topic");
+        let mut expected = Vec::new();
+        for (id, body, outcome) in [
+            (91, b"before".as_slice(), Committed),
+            (92, b"aborted", Aborted),
+            (93, b"after", Committed),
+        ] {
+            let mut request = atomic_request(id, id, 0, body);
+            request.topic_id = partition.topic_id;
+            request.partition_id = partition.partition_id;
+            engine.append(request).expect("append group");
+            if outcome == Aborted {
+                engine.abort_atomic_group(partition, id).expect("abort");
+            } else {
+                engine.commit_atomic_group(partition, id).expect("commit");
+            }
+            if options.atomic_visibility == CommittedOnly {
+                let group = DurableAtomicGroup {
+                    topic_partition: partition,
+                    transaction_id: id,
+                };
+                engine
+                    .durable_sink
+                    .as_ref()
+                    .expect("live sink")
+                    .wait_for_decision(group)
+                    .expect("live decision");
+                expected.push(DurableAtomicDecision { group, outcome });
+            }
+        }
+        let end = DurableSinkCheckpoint {
+            topic_partition: partition,
+            next_placement_sequence: PlacementSequence::new(3),
+            next_offset: LogicalOffset::new(3),
+        };
+        engine
+            .wait_for_durable_sink_checkpoint(end)
+            .expect("live checkpoint");
+        let state = control.state.lock().expect("live sink");
+        assert_eq!(state.checkpoints[&partition], end);
+        assert_eq!(state.appends.len(), 3);
+        assert!(state.staged.is_empty());
+        assert_eq!(state.decisions, expected);
+        let delivery = if options.atomic_visibility == CommittedOnly {
+            DurableAppendDelivery::Stage
+        } else {
+            DurableAppendDelivery::Publish
+        };
+        for (offset, append) in state.appends.iter().enumerate() {
+            assert_eq!(append.reservation.first_offset.get(), offset as u64);
+            assert_eq!(append.reservation.placement.sequence.get(), offset as u64);
+            assert_eq!(append.delivery, delivery);
+        }
+        (state.appends.clone(), state.decisions.clone())
+    }
+
+    #[test]
+    fn blocking_sink_replay_matches_live_delivery_across_an_abort_and_reopen() {
+        use crate::DurableSinkAtomicVisibility::{AllDurable, CommittedOnly};
+
+        for atomic_visibility in [AllDurable, CommittedOnly] {
+            let temp = TempDir::new("sink-replay-abort");
+            let config = config(&temp.0);
+            let partition = TopicPartition::new(TopicId::new(1), LogicalPartitionId::new(0));
+            let options = DurableSinkOptions {
+                atomic_visibility,
+                recovery_timeout: Duration::from_secs(2),
+                ..DurableSinkOptions::default()
+            };
+            let (live, decisions) = write_sink_history(config.clone(), partition, options);
+            let control = Arc::new(RecordingSinkControl::default());
+            for _ in 0..2 {
+                let engine = StreamEngine::open_with_durable_sink(
+                    config.clone(),
+                    recording_sink_config(&control, options),
+                )
+                .expect("reopen with sink");
+                for mode in [
+                    FetchMode::Ordered,
+                    FetchMode::Replicated,
+                    FetchMode::AsAvailable,
+                ] {
+                    let batches = engine
+                        .fetch(FetchRequest {
+                            mode,
+                            ..fetch_request(0)
+                        })
+                        .expect("ordinary read");
+                    assert_eq!(
+                        batches
+                            .iter()
+                            .map(|b| b.first_offset.get())
+                            .collect::<Vec<_>>(),
+                        [0, 2]
+                    );
+                }
+                let mut state = control.state.lock().expect("replayed sink");
+                let end = state.checkpoints[&partition];
+                assert_eq!(end.next_offset.get(), 3);
+                assert_eq!(end.next_placement_sequence.get(), 3);
+                assert!(state.staged.is_empty());
+                assert_eq!(state.appends.len(), live.len());
+                for (actual, expected) in state.appends.iter().zip(&live) {
+                    assert_eq!(actual.reservation, expected.reservation);
+                    assert_eq!(actual.event_id, expected.event_id);
+                    assert_eq!(actual.atomic_group, expected.atomic_group);
+                    assert_eq!(actual.delivery, expected.delivery);
+                    assert_eq!(actual.payload, expected.payload);
+                }
+                state.decisions.sort_by_key(|d| d.group.transaction_id);
+                assert_eq!(state.decisions, decisions);
             }
         }
     }
@@ -5936,6 +6063,16 @@ mod tests {
             .append(reservation, None, b"after-gap", true)
             .expect("append later extent");
         drop(shard);
+
+        let control = Arc::new(RecordingSinkControl::default());
+        let result = StreamEngine::open_with_durable_sink(
+            engine_config.clone(),
+            recording_sink_config(&control, DurableSinkOptions::default()),
+        );
+        assert!(
+            matches!(result, Err(EngineError::DurableSinkCheckpoint(ref msg)) if msg.ends_with("checkpoint sequence 0 and offset 0"))
+        );
+        assert!(control.state.lock().expect("sink").appends.is_empty());
 
         let engine = StreamEngine::open(engine_config).expect("recover");
         assert_eq!(

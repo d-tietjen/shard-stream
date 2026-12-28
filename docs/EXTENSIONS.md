@@ -282,11 +282,17 @@ bytes, checkpoint age, retries, failures, dropped notifications, and dirty
 partitions. The sink checkpoint automatically pins retention, so availability
 mode can increase disk usage until catch-up.
 
+Both `resume_durable_sink` and `resume_durable_sink_until` replay retained
+atomic batches in offset order, including batches whose group later aborted.
+This matches live delivery before the coordinator made its decision. Ordinary
+fetches omit aborted batches. A missing extent still stops sink recovery at
+the first missing offset.
+
 In the default `AllDurable` mode, the sink publishes each append when its
 checkpoint advances. Blocking recovery waits for that checkpoint without
 requiring a separate atomic decision from the sink.
 
-In `CommittedOnly` mode, unresolved atomic chunks are delivered as
+In `CommittedOnly` mode, both live and replayed atomic chunks are delivered as
 `DurableAppendDelivery::Stage`. The shared sink must durably stage them,
 declare `supports_committed_only`, implement `pending_atomic_groups`, and make
 `finalize_atomic_group` idempotently apply commit or abort decisions. A

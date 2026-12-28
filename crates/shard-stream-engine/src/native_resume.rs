@@ -1146,24 +1146,17 @@ impl Scope {
     }
     fn fetch_stored(
         &mut self,
-        partition: TopicPartition,
-        offset: LogicalOffset,
-        max_bytes: u32,
+        request: FetchRequest,
+        visibility: FetchVisibility,
     ) -> Result<(), NativeResumeFailure> {
         self.work.charge(Debit {
             fetch_passes: 1,
             ..Debit::default()
         })?;
-        match super::bounded_fetch::stored_with_budget(
+        match super::bounded_fetch::stored_with_visibility(
             &self.owner,
-            FetchRequest {
-                request_id: 0,
-                topic_id: partition.topic_id,
-                partition_id: partition.partition_id,
-                start_offset: offset,
-                max_bytes,
-                mode: FetchMode::Ordered,
-            },
+            request,
+            visibility,
             self.work.limits().fetch,
             &self.work.inner.fetch,
         ) {
@@ -1444,7 +1437,7 @@ trait ReplicationReplay {
     fn fetch_stored_internal(
         &mut self,
         request: FetchRequest,
-        include_unresolved: bool,
+        visibility: FetchVisibility,
     ) -> Result<Vec<StoredBatch>, Self::Error>;
     fn replicate(
         &mut self,
@@ -1471,10 +1464,9 @@ impl ReplicationReplay for OrdinaryReplication<'_> {
     fn fetch_stored_internal(
         &mut self,
         request: FetchRequest,
-        include_unresolved: bool,
+        visibility: FetchVisibility,
     ) -> EngineResult<Vec<StoredBatch>> {
-        self.engine
-            .fetch_stored_internal(request, include_unresolved)
+        self.engine.fetch_stored_internal(request, visibility)
     }
     fn replicate(&mut self, batch: ReplicaAppend, required_followers: u32) -> EngineResult<u32> {
         self.transport.replicate(batch, required_followers)
@@ -1505,7 +1497,7 @@ fn replay_replication<R: ReplicationReplay>(
                     max_bytes,
                     mode: FetchMode::Ordered,
                 },
-                true,
+                FetchVisibility::Replication,
             )?;
             if batches.is_empty() {
                 return Err(EngineError::CorruptState(format!(
@@ -1615,11 +1607,9 @@ impl ReplicationReplay for StrictReplication<'_> {
     fn fetch_stored_internal(
         &mut self,
         request: FetchRequest,
-        _include_unresolved: bool,
+        visibility: FetchVisibility,
     ) -> Result<Vec<StoredBatch>, Self::Error> {
-        let partition = TopicPartition::new(request.topic_id, request.partition_id);
-        self.0
-            .fetch_stored(partition, request.start_offset, request.max_bytes)?;
+        self.0.fetch_stored(request, visibility)?;
         let count = self.0.buffered.len();
         let bytes = add(
             add(
@@ -1872,7 +1862,7 @@ trait SinkReplay {
     fn fetch_stored_internal(
         &mut self,
         request: FetchRequest,
-        unresolved: bool,
+        visibility: FetchVisibility,
     ) -> Result<Vec<StoredBatch>, Self::Error>;
     fn make_append(&mut self, batch: StoredBatch) -> Result<DurableAppend, Self::Error>;
     fn enqueue_replay(
@@ -1937,9 +1927,9 @@ impl SinkReplay for OrdinarySink<'_> {
     fn fetch_stored_internal(
         &mut self,
         request: FetchRequest,
-        unresolved: bool,
+        visibility: FetchVisibility,
     ) -> EngineResult<Vec<StoredBatch>> {
-        self.engine.fetch_stored_internal(request, unresolved)
+        self.engine.fetch_stored_internal(request, visibility)
     }
     fn make_append(&mut self, batch: StoredBatch) -> EngineResult<DurableAppend> {
         Ok(durable_append_from_stored(&self.engine.config, batch))
@@ -2036,9 +2026,12 @@ fn replay_sink<R: SinkReplay>(
                     max_bytes,
                     mode: FetchMode::Ordered,
                 },
-                true,
+                FetchVisibility::SinkReplay,
             )?;
-            if batches.is_empty() {
+            if batches
+                .first()
+                .is_none_or(|batch| batch.reservation.first_offset >= target_end)
+            {
                 return Err(EngineError::CorruptState(format!(
                     "durable sink recovery found no batch at offset {} for {}/{}",
                     checkpoint.next_offset, topic_partition.topic_id, topic_partition.partition_id

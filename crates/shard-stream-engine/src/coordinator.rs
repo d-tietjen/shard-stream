@@ -11,7 +11,9 @@ use shard_stream_core::{
     RecordId, Reservation, RingEpoch, SequencerState, ShardId, TopicId, TopicPartition,
     TopicSequencer,
 };
-use shard_stream_protocol::{AppendResponse, AtomicGroupIdentity, Durability, ProducerIdentity};
+use shard_stream_protocol::{
+    AppendResponse, AtomicGroupIdentity, Durability, FetchMode, ProducerIdentity,
+};
 use shardlog::{
     CoordinatorJournal, DIGEST_XXH3_128, ExtentCatalogEntry, JournalEvent, ProducerSequence,
     StorageError,
@@ -149,11 +151,31 @@ impl CommittedBatchSet {
     }
 }
 
+/// Select the coordinator view without changing the public fetch modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FetchVisibility {
+    Committed,
+    Replication,
+    SinkReplay,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FetchBounds {
     pub(crate) physical_end: LogicalOffset,
     pub(crate) ordered_end: LogicalOffset,
     pub(crate) replicated_end: LogicalOffset,
+}
+
+impl FetchBounds {
+    pub(crate) fn end_for(self, visibility: FetchVisibility, mode: FetchMode) -> LogicalOffset {
+        match visibility {
+            FetchVisibility::Committed => match mode {
+                FetchMode::Replicated => self.replicated_end,
+                FetchMode::Ordered | FetchMode::AsAvailable => self.ordered_end,
+            },
+            FetchVisibility::Replication | FetchVisibility::SinkReplay => self.physical_end,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,9 +267,9 @@ impl PartitionState {
     fn committed_candidates(
         &self,
         candidates: &[BatchId],
-        include_unresolved: bool,
+        visibility: FetchVisibility,
     ) -> EngineResult<CommittedBatchSet> {
-        bounded_fetch::committed_candidates(self, candidates, include_unresolved, None, usize::MAX)
+        bounded_fetch::committed_candidates(self, candidates, visibility, None, usize::MAX)
             .map_err(bounded_fetch::Failure::into_engine_error)
     }
 
@@ -740,7 +762,7 @@ enum CoordinatorCommand {
     CommittedCandidates {
         topic_partition: TopicPartition,
         candidates: Vec<BatchId>,
-        include_unresolved: bool,
+        visibility: FetchVisibility,
         response: SyncSender<EngineResult<CommittedBatchSet>>,
     },
     Watermarks {
@@ -1263,7 +1285,7 @@ impl CoordinatorPool {
         &self,
         topic_partition: TopicPartition,
         candidates: Vec<BatchId>,
-        include_unresolved: bool,
+        visibility: FetchVisibility,
     ) -> EngineResult<CommittedBatchSet> {
         let (response, receiver) = sync_channel(1);
         self.send(
@@ -1271,7 +1293,7 @@ impl CoordinatorPool {
             CoordinatorCommand::CommittedCandidates {
                 topic_partition,
                 candidates,
-                include_unresolved,
+                visibility,
                 response,
             },
         )?;
@@ -1809,11 +1831,11 @@ fn run_coordinator(
             CoordinatorCommand::CommittedCandidates {
                 topic_partition,
                 candidates,
-                include_unresolved,
+                visibility,
                 response,
             } => {
                 let result = state(&states, topic_partition)
-                    .and_then(|state| state.committed_candidates(&candidates, include_unresolved));
+                    .and_then(|state| state.committed_candidates(&candidates, visibility));
                 let _ = response.send(result);
             }
             CoordinatorCommand::Watermarks {

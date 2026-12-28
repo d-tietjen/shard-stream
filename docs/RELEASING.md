@@ -5,7 +5,7 @@ The public workspace publishes one lockstep version across eleven crates.
 `shard-stream-bench` is an internal harness; neither is published.
 
 See [`CHANGELOG.md`](../CHANGELOG.md) for changes and compatibility guidance
-for `0.4.4`. Updating the workspace version does not publish or reserve it.
+for `0.4.5`. Updating the workspace version does not publish or reserve it.
 Check the registry versions and release tags before publishing. Published
 packages and release tags remain immutable.
 

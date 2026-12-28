@@ -48,6 +48,7 @@ struct State {
 }
 #[derive(Debug)]
 struct FileSink {
+    visibility: DurableSinkAtomicVisibility,
     state: Mutex<State>,
     applied: AtomicUsize,
     cleanup: Option<Gate>,
@@ -174,7 +175,9 @@ impl DurableAppendSink for FileSink {
         assert_eq!(appends.len(), 1);
         assert_eq!(
             appends[0].delivery,
-            if appends[0].atomic_group.is_some() {
+            if appends[0].atomic_group.is_some()
+                && self.visibility == DurableSinkAtomicVisibility::CommittedOnly
+            {
                 crate::DurableAppendDelivery::Stage
             } else {
                 crate::DurableAppendDelivery::Publish
@@ -196,6 +199,21 @@ struct Factory {
 }
 impl Factory {
     fn new(path: &Path, cleanup: Option<Gate>, read_only: bool) -> Arc<Self> {
+        Self::configured(
+            path,
+            cleanup,
+            read_only,
+            DurableSinkAtomicVisibility::CommittedOnly,
+            true,
+        )
+    }
+    fn configured(
+        path: &Path,
+        cleanup: Option<Gate>,
+        read_only: bool,
+        visibility: DurableSinkAtomicVisibility,
+        pending: bool,
+    ) -> Arc<Self> {
         if read_only {
             fs::write(path, []).expect("actual read-only sink target");
         }
@@ -211,6 +229,7 @@ impl Factory {
         };
         Arc::new(Self {
             sink: Arc::new(FileSink {
+                visibility,
                 state: Mutex::new(State {
                     file,
                     checkpoint: None,
@@ -222,7 +241,7 @@ impl Factory {
             }),
             strict: AtomicUsize::new(0),
             ordinary: AtomicUsize::new(0),
-            pending: true,
+            pending,
             unsupported: AtomicBool::new(false),
             decisions: AtomicUsize::new(0),
         })
@@ -301,7 +320,11 @@ impl DurableAppendSinkFactory for Factory {
         decision: DurableAtomicDecision,
         work: &NativeResumeWork,
     ) -> NativeResumeCallbackResult<()> {
-        assert_eq!(decision.outcome, AtomicGroupState::Committed);
+        let kind = match decision.outcome {
+            AtomicGroupState::Committed => 2,
+            AtomicGroupState::Aborted => 3,
+            AtomicGroupState::Unresolved => panic!("unexpected unresolved decision"),
+        };
         let checkpoint = self
             .sink
             .state
@@ -310,7 +333,7 @@ impl DurableAppendSinkFactory for Factory {
             .checkpoint
             .expect("actual replayed checkpoint");
         self.sink.record(
-            2,
+            kind,
             &decision.group.transaction_id.to_le_bytes(),
             checkpoint,
             work,
@@ -450,6 +473,14 @@ fn open_owned(
             .commit_atomic_group(partition(), GROUP)
             .expect("actual durable source decision");
     }
+    recover_owned(cfg, factory, mode)
+}
+
+fn recover_owned(
+    cfg: EngineConfig,
+    factory: Arc<Factory>,
+    mode: DurableSinkRecoveryMode,
+) -> (EngineHandle, NativeResumeGcPolicy, Arc<Checks>) {
     let expiry = Instant::now() + Duration::from_secs(60);
     let checks = Arc::new(Checks {
         denied: AtomicBool::new(false),
@@ -521,9 +552,10 @@ fn open_owned(
     .expect("actual bounded native census")
     .restore_storage()
     .expect("actual consuming owned store");
+    let atomic_visibility = factory.sink.visibility;
     let sink = DurableSinkConfig::new(factory).with_options(DurableSinkOptions {
         recovery_mode: mode,
-        atomic_visibility: DurableSinkAtomicVisibility::CommittedOnly,
+        atomic_visibility,
         worker_count: 1,
         max_pending_items: 32,
         max_pending_bytes: Some(2 << 20),
@@ -617,6 +649,142 @@ fn strict_sink_replay_physically_applies_atomic_history_in_both_modes_and_retain
         DirectoryOwnership::acquire(&root.0.join("data"))
             .expect("last actual report releases root");
     }
+}
+
+#[test]
+fn bounded_sink_replay_matches_live_delivery_across_an_abort_and_reopen() {
+    use crate::DurableSinkAtomicVisibility::{AllDurable, CommittedOnly};
+
+    for atomic_visibility in [AllDurable, CommittedOnly] {
+        let root = Temporary::new();
+        let cfg = config(&root.0);
+        let (live, decisions) = crate::engine::tests::write_sink_history(
+            cfg.clone(),
+            partition(),
+            DurableSinkOptions {
+                atomic_visibility,
+                ..DurableSinkOptions::default()
+            },
+        );
+        let path = root.0.join("sink-transactions");
+        let factory = Factory::configured(&path, None, false, atomic_visibility, false);
+        for expected_passes in [3, 0] {
+            let (handle, policy, _) = recover_owned(
+                cfg.clone(),
+                factory.clone(),
+                DurableSinkRecoveryMode::Blocking,
+            );
+            let expiry = Instant::now() + Duration::from_secs(30);
+            let report = handle
+                .resume_durable_sink_until(&[partition()], policy, limits(), expiry)
+                .expect("replay one stored batch per fetch");
+            assert_eq!(report.usage().fetch_passes, expected_passes);
+            assert_eq!(report.usage().batches, expected_passes);
+            assert_eq!(factory.ordinary.load(Ordering::Relaxed), 0);
+            let end = factory
+                .sink
+                .state
+                .lock()
+                .expect("sink")
+                .checkpoint
+                .expect("checkpoint");
+            assert_eq!(end.next_placement_sequence.get(), 3);
+            assert_eq!(end.next_offset.get(), 3);
+            let records = physical_records(&path);
+            assert_eq!(records.len(), live.len() + decisions.len());
+            for (record, append) in records.iter().zip(&live) {
+                assert_eq!(record.0, 1);
+                assert_eq!(record.1, append.reservation.last_offset.get() + 1);
+                assert_eq!(record.2.as_slice(), append.payload.as_ref());
+            }
+            for decision in &decisions {
+                let kind = if decision.outcome == AtomicGroupState::Aborted {
+                    3
+                } else {
+                    2
+                };
+                assert!(records.contains(&(
+                    kind,
+                    3,
+                    decision.group.transaction_id.to_le_bytes().to_vec()
+                )));
+            }
+            let mut reads = limits().fetch;
+            reads.max_selected_batches = 3;
+            let visible = handle
+                .fetch_until(fetch(), reads, expiry)
+                .expect("ordinary bounded read");
+            assert_eq!(
+                visible
+                    .batches()
+                    .iter()
+                    .map(|batch| batch.first_offset.get())
+                    .collect::<Vec<_>>(),
+                [0, 2]
+            );
+        }
+    }
+}
+
+#[test]
+fn bounded_sink_stops_at_the_missing_offset_between_stored_batches() {
+    let root = Temporary::new();
+    let cfg = config(&root.0);
+    let path = root.0.join("sink-gap");
+    {
+        let writer = StreamEngine::open(cfg.clone()).expect("real source");
+        writer
+            .create_topic(TopicConfig {
+                topic_id: partition().topic_id,
+                partitions: 1,
+                shards: Some(vec![ShardId::new(0)]),
+            })
+            .expect("single lane");
+    }
+    {
+        let mut store = shardlog::ShardStore::open(shardlog::ShardStoreConfig {
+            directory: cfg.data_dir.join("shards/shard-0"),
+            shard_id: ShardId::new(0),
+            target_pack_bytes: cfg.target_pack_bytes,
+            max_batch_bytes: cfg.max_batch_bytes,
+        })
+        .expect("source storage");
+        for offset in [0, 2] {
+            let reservation = Reservation {
+                topic_id: partition().topic_id,
+                partition_id: partition().partition_id,
+                batch_id: BatchId::new(u128::from(offset)),
+                first_offset: LogicalOffset::new(offset),
+                last_offset: LogicalOffset::new(offset),
+                record_count: NonZeroU32::new(1).expect("one record"),
+                placement: Placement {
+                    virtual_lane_id: ShardId::new(0),
+                    ring_epoch: RingEpoch::new(1),
+                    leader_epoch: LeaderEpoch::new(0),
+                    sequence: shard_stream_core::PlacementSequence::new(offset),
+                },
+            };
+            store
+                .append(reservation, None, b"retained", true)
+                .expect("write extent");
+        }
+    }
+    let factory = Factory::new(&path, None, false);
+    let (handle, policy, _) =
+        recover_owned(cfg, factory.clone(), DurableSinkRecoveryMode::Blocking);
+    let error = handle
+        .resume_durable_sink_until(
+            &[partition()],
+            policy,
+            limits(),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .expect_err("a missing extent cannot advance the sink");
+    assert!(
+        matches!(error.failure(), NativeResumeFailure::Engine(EngineError::DurableSinkCheckpoint(msg)) if msg.ends_with("checkpoint sequence 1 and offset 1")),
+        "{error:?}"
+    );
+    assert_eq!(physical_records(&path), [(1, 1, b"retained".to_vec())]);
 }
 
 #[test]
@@ -1045,7 +1213,13 @@ fn strict_sink_clone_budget_refusal_keeps_original_promotable_input_before_dispa
             )
             .expect("actual recovered owner and cumulative work");
             scope
-                .fetch_stored(partition(), LogicalOffset::new(0), 1 << 20)
+                .fetch_stored(
+                    FetchRequest {
+                        max_bytes: 1 << 20,
+                        ..fetch()
+                    },
+                    FetchVisibility::SinkReplay,
+                )
                 .expect("actual bounded native WAL read");
             let batch = scope
                 .buffered
@@ -1134,7 +1308,13 @@ fn strict_replica_clone_budget_refusal_retains_actual_owned_input_before_transpo
         )
         .expect("actual recovered owner and original work");
         scope
-            .fetch_stored(partition(), LogicalOffset::new(0), 1 << 20)
+            .fetch_stored(
+                FetchRequest {
+                    max_bytes: 1 << 20,
+                    ..fetch()
+                },
+                FetchVisibility::Replication,
+            )
             .expect("actual bounded WAL source");
         let batch = scope
             .buffered
@@ -1218,7 +1398,7 @@ fn strict_sink_checkpoint_publication_contention_keeps_completed_callback() {
     )
     .expect("actual same-owner scope");
     scope
-        .fetch_stored(partition(), LogicalOffset::new(0), 4096)
+        .fetch_stored(fetch(), FetchVisibility::SinkReplay)
         .expect("real source frame");
     let batch = scope
         .buffered
@@ -1291,7 +1471,7 @@ fn strict_sink_decision_publication_contention_keeps_completed_callback() {
     )
     .expect("actual same-owner scope");
     scope
-        .fetch_stored(partition(), LogicalOffset::new(0), 4096)
+        .fetch_stored(fetch(), FetchVisibility::SinkReplay)
         .expect("real source frame");
     let batch = scope.buffered.pop_front().expect("actual stored frame");
     let append = durable_append_from_stored(&scope.owner.config, batch);

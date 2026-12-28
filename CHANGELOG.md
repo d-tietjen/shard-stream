@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.5 (unreleased)
+
+- Replay stored atomic batches through aborted transactions during blocking
+  and bounded sink recovery. `AllDurable` publishes every durable append.
+  `CommittedOnly` stages each group and applies its commit or abort decision.
+  Ordinary reads still omit aborted records, and missing batches still stop
+  recovery. Public APIs and on-disk formats are unchanged.
+
 ## 0.4.4 (unreleased)
 
 - Wake the responsible durable sink worker for checkpoint and atomic decision
