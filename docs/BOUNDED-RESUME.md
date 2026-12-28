@@ -86,16 +86,21 @@ The unchanged ordinary dispatcher fields and bounded-detach behavior remain
 intact. A recovered engine still joins its actual sink workers before releasing
 its retained native storage custody.
 
-AllDurable mode preserves the original no-op pending-group/decision policy;
-`callback_entered()` distinguishes that policy from an entered provider call.
-A successful ordinary no-op is not evidence of an atomic publish transaction.
+On Linux and Android, `EngineHandle::resume_durable_sink_until` replays stored
+atomic batches through the same checkpoint sequence as a live sink. An abort
+retains the original batch and payload. A missing extent stops replay at the
+expected offset. Each fetch pass shares the original expiry and cumulative
+storage allowance.
 
-These callback producers are not yet a complete public strict sink-resume
-entry. Genuine consuming Core GC is available through the actual lane command
-below. Concrete SDK callbacks, bounded dirty/wait/cache operations and earlier
-sink-handle opening must still implement their own bounded physical phases.
-The legacy garbage-collection and opening paths cannot be qualified by outer
-expiry checks or by these callback APIs.
+`AllDurable` publishes these appends without a separate decision callback.
+`CommittedOnly` stages them and passes each recovered decision to the sink.
+`callback_entered()` distinguishes a provider call from a no-op. See the
+[durable sink contract](EXTENSIONS.md#durable-append-sink) for idempotence and
+ordering requirements.
+
+The bounded entry requires provider implementations of the bounded callbacks
+and owned stores for the GC command below. Opening sink handles and bounding
+the provider's own physical work remain the caller's responsibility.
 
 ## Regression source scope
 

@@ -394,7 +394,7 @@ fn shared_native_selector_matches_whole_original_oracle_on_real_multishard_histo
         .collect();
     let committed = handle
         .coordinators
-        .committed_candidates(partition(), candidates, false)
+        .committed_candidates(partition(), candidates, FetchVisibility::Committed)
         .expect("actual current coordinator bitmap");
     let bounds = handle
         .coordinators

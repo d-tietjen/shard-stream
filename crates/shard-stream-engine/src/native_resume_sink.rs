@@ -184,11 +184,11 @@ impl SinkReplay for StrictSink<'_> {
     fn fetch_stored_internal(
         &mut self,
         request: FetchRequest,
-        unresolved: bool,
+        visibility: FetchVisibility,
     ) -> Result<Vec<StoredBatch>, Self::Error> {
         // The strict replication delegate uses this same real retained-fetch
         // producer and charged metadata/Bytes copies, including unresolved WAL.
-        StrictReplication(&mut *self.0).fetch_stored_internal(request, unresolved)
+        StrictReplication(&mut *self.0).fetch_stored_internal(request, visibility)
     }
     fn make_append(&mut self, batch: StoredBatch) -> Result<DurableAppend, Self::Error> {
         let bytes = size_of::<DurableAppend>() + size_of::<RecordId>();

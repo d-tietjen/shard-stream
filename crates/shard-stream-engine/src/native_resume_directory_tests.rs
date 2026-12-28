@@ -125,7 +125,7 @@ fn dynamic_directory_two_lanes_keep_published_prefix_and_veto_next_native_read()
             }
         }));
         let mut scope = scope;
-        let actual = scope.fetch_stored(partition(), LogicalOffset::new(0), 4096);
+        let actual = scope.fetch_stored(fetch(), FetchVisibility::Replication);
         (scope, actual)
     });
     let (mutex, cv) = &*control;
@@ -448,12 +448,18 @@ fn native_resume_raw_read_error_keeps_original_core_fetch_ledgers_and_first_fail
         .expect("same original native resume owner");
     let escaped = scope.work.clone();
     scope
-        .fetch_stored(partition(), LogicalOffset::new(0), 4096)
+        .fetch_stored(fetch(), FetchVisibility::Replication)
         .expect("first actual native range fits its original read allowance");
     assert_eq!(scope.buffered.len(), 1);
     assert!(
         scope
-            .fetch_stored(partition(), LogicalOffset::new(1), 4096)
+            .fetch_stored(
+                FetchRequest {
+                    start_offset: LogicalOffset::new(1),
+                    ..fetch()
+                },
+                FetchVisibility::Replication
+            )
             .is_err()
     );
     let fetched = scope

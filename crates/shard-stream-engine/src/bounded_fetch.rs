@@ -475,7 +475,14 @@ impl EngineHandle {
         scope.budget = Some(budget.clone());
         let prepared = (|| {
             budget.check()?;
-            run(self, request, false, limits, &budget, &mut scope)?;
+            run(
+                self,
+                request,
+                FetchVisibility::Committed,
+                limits,
+                &budget,
+                &mut scope,
+            )?;
             budget.check()?;
             let count = scope.materialized.len();
             let bytes = product(count, size_of::<FetchedBatch>())
@@ -515,17 +522,6 @@ impl EngineHandle {
     }
 }
 
-// Native replay uses the SAME source algorithm, original E and cumulative
-// storage budget across every pass. This adds no public fetch entry or policy.
-pub(super) fn stored_with_budget(
-    owner: &EngineHandle,
-    request: FetchRequest,
-    limits: NativeFetchLimits,
-    budget: &StorageFetchBudget,
-) -> Result<VecDeque<StoredBatch>, RetainedNativeFetchError> {
-    stored_with_visibility(owner, request, true, limits, budget)
-}
-
 // Origin progress must use the ordinary Ordered visibility boundary, unlike
 // recovered sink/replication replay, which intentionally includes unresolved.
 pub(super) fn visible_with_budget(
@@ -534,7 +530,7 @@ pub(super) fn visible_with_budget(
     limits: NativeFetchLimits,
     budget: &StorageFetchBudget,
 ) -> Result<VecDeque<StoredBatch>, RetainedNativeFetchError> {
-    stored_with_visibility(owner, request, false, limits, budget)
+    stored_with_visibility(owner, request, FetchVisibility::Committed, limits, budget)
 }
 
 pub(super) fn command_slots(shards: usize) -> Result<usize, StorageFetchFailure> {
@@ -543,10 +539,10 @@ pub(super) fn command_slots(shards: usize) -> Result<usize, StorageFetchFailure>
     sum(2, product(shards, 2)?)
 }
 
-fn stored_with_visibility(
+pub(super) fn stored_with_visibility(
     owner: &EngineHandle,
     request: FetchRequest,
-    include_unresolved: bool,
+    visibility: FetchVisibility,
     limits: NativeFetchLimits,
     budget: &StorageFetchBudget,
 ) -> Result<VecDeque<StoredBatch>, RetainedNativeFetchError> {
@@ -562,14 +558,7 @@ fn stored_with_visibility(
     if let Err(error) = budget.check() {
         return Err(scope.fail(error.into()));
     }
-    if let Err(error) = run(
-        owner,
-        request,
-        include_unresolved,
-        limits,
-        budget,
-        &mut scope,
-    ) {
+    if let Err(error) = run(owner, request, visibility, limits, budget, &mut scope) {
         return Err(scope.fail(error));
     }
     if let Err(error) = budget.check() {
@@ -581,7 +570,7 @@ fn stored_with_visibility(
 fn run(
     owner: &EngineHandle,
     request: FetchRequest,
-    include_unresolved: bool,
+    visibility: FetchVisibility,
     limits: NativeFetchLimits,
     budget: &StorageFetchBudget,
     scope: &mut Scope,
@@ -645,14 +634,7 @@ fn run(
             .coordinators
             .fetch_snapshot_until(topic_partition, request.start_offset, budget)?;
     budget.check()?;
-    let ordered_end = if include_unresolved {
-        bounds.physical_end
-    } else {
-        match request.mode {
-            FetchMode::Replicated => bounds.replicated_end,
-            FetchMode::Ordered | FetchMode::AsAvailable => bounds.ordered_end,
-        }
-    };
+    let ordered_end = bounds.end_for(visibility, request.mode);
     for (lane, shard) in owner.shards.iter().enumerate() {
         budget.check()?;
         let completion = scope
@@ -701,7 +683,7 @@ fn run(
     let committed = owner.coordinators.committed_candidates_until(
         topic_partition,
         candidates,
-        include_unresolved,
+        visibility,
         limits.max_candidate_window,
         budget,
     )?;

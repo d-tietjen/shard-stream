@@ -176,7 +176,7 @@ fn source_batch(path: &std::path::Path, atomic: bool) -> ReplicaAppend {
         .append(request)
         .expect("actual durable source append");
     let stored = leader
-        .fetch_stored_internal(fetch_request(0), true)
+        .fetch_stored_internal(fetch_request(0), FetchVisibility::Replication)
         .expect("checksummed source WAL")
         .pop()
         .expect("one actual source batch");
@@ -297,7 +297,7 @@ fn assert_unallocated(
     }
     assert!(
         receiver
-            .fetch_stored_internal(fetch_request(0), true)
+            .fetch_stored_internal(fetch_request(0), FetchVisibility::Replication)
             .expect("actual receiver WAL")
             .is_empty()
     );
@@ -374,7 +374,7 @@ fn guarded_replica_refusal_preserves_source_coordinates_and_later_real_sink_repl
         assert_eq!(response.placement, batch.reservation.placement);
         assert_eq!(response.first_offset, batch.reservation.first_offset);
         let wal = receiver
-            .fetch_stored_internal(fetch_request(0), true)
+            .fetch_stored_internal(fetch_request(0), FetchVisibility::Replication)
             .expect("actual receiver WAL");
         assert_eq!(wal.len(), 1);
         assert_eq!(wal[0].reservation, batch.reservation);
@@ -423,7 +423,7 @@ fn guarded_replica_refusal_preserves_source_coordinates_and_later_real_sink_repl
         .expect("actual cold receiver recovery");
         assert_eq!(
             reopened
-                .fetch_stored_internal(fetch_request(0), true)
+                .fetch_stored_internal(fetch_request(0), FetchVisibility::Replication)
                 .expect("checksummed recovered WAL"),
             wal
         );
@@ -578,7 +578,7 @@ fn guarded_replica_compare_conflict_changes_no_epoch_producer_or_atomic_state() 
         .expect("later fitting remote commit");
     assert_eq!(
         receiver
-            .fetch_stored_internal(fetch_request(0), true)
+            .fetch_stored_internal(fetch_request(0), FetchVisibility::Replication)
             .expect("actual receiver data")[0]
             .reservation,
         batch.reservation

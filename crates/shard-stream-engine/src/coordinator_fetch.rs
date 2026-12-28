@@ -66,7 +66,7 @@ pub(super) enum Command {
     Candidates {
         topic_partition: TopicPartition,
         candidates: Vec<BatchId>,
-        include_unresolved: bool,
+        visibility: FetchVisibility,
         max_window: usize,
         budget: StorageFetchBudget,
         response: SyncSender<Result<CommittedBatchSet, Failure>>,
@@ -138,7 +138,7 @@ impl CoordinatorPool {
         &self,
         topic_partition: TopicPartition,
         candidates: Vec<BatchId>,
-        include_unresolved: bool,
+        visibility: FetchVisibility,
         max_window: usize,
         budget: &StorageFetchBudget,
     ) -> Result<CommittedBatchSet, Failure> {
@@ -160,7 +160,7 @@ impl CoordinatorPool {
             Command::Candidates {
                 topic_partition,
                 candidates,
-                include_unresolved,
+                visibility,
                 max_window,
                 budget: budget.clone(),
                 response,
@@ -196,7 +196,7 @@ pub(super) fn execute(states: &HashMap<TopicPartition, PartitionState>, command:
         Command::Candidates {
             topic_partition,
             candidates,
-            include_unresolved,
+            visibility,
             max_window,
             budget,
             response,
@@ -204,13 +204,7 @@ pub(super) fn execute(states: &HashMap<TopicPartition, PartitionState>, command:
             let observed = (|| {
                 budget.check()?;
                 let state = state(states, topic_partition)?;
-                committed_candidates(
-                    state,
-                    &candidates,
-                    include_unresolved,
-                    Some(&budget),
-                    max_window,
-                )
+                committed_candidates(state, &candidates, visibility, Some(&budget), max_window)
             })();
             let _ = response.send(finish(&budget, observed));
         }
@@ -220,7 +214,7 @@ pub(super) fn execute(states: &HashMap<TopicPartition, PartitionState>, command:
 pub(super) fn committed_candidates(
     state: &PartitionState,
     candidates: &[BatchId],
-    include_unresolved: bool,
+    visibility: FetchVisibility,
     budget: Option<&StorageFetchBudget>,
     max_window: usize,
 ) -> Result<CommittedBatchSet, Failure> {
@@ -280,8 +274,16 @@ pub(super) fn committed_candidates(
             budget.charge_values(0, 0, size_of::<BatchId>() + size_of::<BatchRuntime>())?;
         }
         if state.batches.get(batch_id.get()).is_some_and(|batch| {
-            batch.status == BatchStatus::Committed
-                || (include_unresolved && batch.status == BatchStatus::Unresolved)
+            match batch.status {
+                BatchStatus::Committed => true,
+                BatchStatus::Unresolved => visibility != FetchVisibility::Committed,
+                // An aborted atomic append was delivered to a live sink before
+                // the decision. Synthetic gaps have no stored group to replay.
+                BatchStatus::Aborted => {
+                    visibility == FetchVisibility::SinkReplay && batch.atomic_group.is_some()
+                }
+                BatchStatus::Pending => false,
+            }
         }) {
             committed.insert(*batch_id);
         }
